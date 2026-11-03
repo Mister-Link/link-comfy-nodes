@@ -28,6 +28,16 @@ SMOOTHING_WINDOW = 5
 
 
 def _foreground(mask: np.ndarray):
+    # ComfyUI masks use 0 for opaque and 1 for transparent.  An RGB image
+    # without an alpha channel therefore arrives here as an all-zero mask;
+    # that means "no mask supplied", not "the entire frame is invisible".
+    # Treat tiny interpolation residue the same way so Join/Split Image with
+    # Alpha cannot erase the registration signal and output alpha.
+    if not np.any(np.abs(mask) > (1.0 / 255.0)):
+        h, w = mask.shape
+        opaque = np.ones_like(mask, dtype=np.float32)
+        return opaque, opaque, (0, 0, w, h)
+
     mask_u8 = np.clip(mask * 255, 0, 255).astype(np.uint8)
     _, binary = cv2.threshold(mask_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     border = np.concatenate([binary[0], binary[-1], binary[:, 0], binary[:, -1]])
