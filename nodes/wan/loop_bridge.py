@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 
 import torch
 
@@ -87,13 +86,13 @@ class WANLoopBridge:
                     "INT",
                     {
                         "default": 4,
-                        "min": 1,
-                        "max": 9998,
-                        "step": 1,
+                        "min": 4,
+                        "max": 9996,
+                        "step": 4,
                         "tooltip": (
-                            "Number of generated frames inserted into the skipped seam. Use a multiple "
-                            "of 4: WAN generates in 4-frame groups, and a group shared with context "
-                            "frames makes the last generated frame copy the frame after the seam."
+                            "Number of generated frames inserted into the skipped seam (multiples of 4). "
+                            "WAN generates in 4-frame groups; a group shared with context frames makes "
+                            "the generated frames copy the frames around the seam."
                         ),
                     },
                 ),
@@ -132,8 +131,12 @@ class WANLoopBridge:
             raise ValueError("skip_end_frames must be non-negative.")
         if skip_begin_frames < 0:
             raise ValueError("skip_begin_frames must be non-negative.")
-        if insert_frames < 1:
-            raise ValueError("insert_frames must be at least one.")
+        if insert_frames < 4 or insert_frames % 4 != 0:
+            raise ValueError(
+                f"insert_frames must be a multiple of 4 (4, 8, 12, ...); received {insert_frames}. "
+                "WAN generates in 4-frame groups, so other counts make the bridge frames copy "
+                "their neighbours."
+            )
         if context_frames < 2:
             raise ValueError(
                 "context_frames must be at least 2 so the bridge has source context "
@@ -188,19 +191,11 @@ class WANLoopBridge:
         # WAN's VAE packs frames as [1] + groups of 4. A generated frame that
         # shares a group with fixed context frames gets pinned to them (it
         # comes out as a near-copy of the neighbouring context frame). Pad the
-        # front so the generated window starts on a group boundary; when
+        # front so the generated window starts on a group boundary; since
         # insert_frames is a multiple of 4 it then also ends on one.
         padding_before_count = (1 - context_before_frames) % 4
         padding_after_count = (1 - (padding_before_count + base_segment_count)) % 4
         segment_padding_count = padding_before_count + padding_after_count
-        if insert_frames % 4 != 0:
-            logging.warning(
-                "WAN Loop Bridge: insert_frames=%d is not a multiple of 4, so the last "
-                "generated latent group also contains fixed context frames; the final "
-                "generated frame(s) will tend to copy the first frame after the seam. "
-                "Use insert_frames 4/8/12... (adjust skip_* to keep the length).",
-                insert_frames,
-            )
 
         def _padding_slice(start: int, end: int, count: int, fallback: torch.Tensor):
             if count < 1:
