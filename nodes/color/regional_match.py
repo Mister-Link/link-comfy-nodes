@@ -157,18 +157,21 @@ class MatchColorsRegionalNode:
                 "images": ("IMAGE",),
                 "reference_frames": ("STRING", {
                     "default": "",
-                    "tooltip": "Frames that have the correct colors, 1-based, e.g. '1-20' or '1-5, 9'. "
-                               "Empty = all frames (median, so a few bad frames don't count)."}),
+                    "tooltip": "Only used when no reference_image is connected: frames with the correct "
+                               "colors, 1-based, e.g. '1-20' or '1-5, 9'. Empty = all frames (median)."}),
             },
             "optional": {
                 "mask": ("MASK", {"tooltip": "Alpha/mask from the loader (either convention). "
                                              "Connect it to keep transparency."}),
-                "reference_image": ("IMAGE", {"tooltip": "Optional: match to this image instead of "
-                                                         "the reference frames."}),
+                "reference_image": ("IMAGE", {"tooltip": "The true reference: every frame is matched to "
+                                                         "this image's palette. If not connected, the "
+                                                         "reference frames are used instead."}),
+                "reference_mask": ("MASK", {"tooltip": "Alpha/mask of the reference image (from its "
+                                                       "loader). Needed if the reference is transparent."}),
             },
         }
 
-    def match(self, images, reference_frames="", mask=None, reference_image=None):
+    def match(self, images, reference_frames="", mask=None, reference_image=None, reference_mask=None):
         out_device = images.device
         dev = torch.device("cuda") if torch.cuda.is_available() else images.device
         gen = torch.Generator(device=dev)
@@ -184,7 +187,7 @@ class MatchColorsRegionalNode:
         if reference_image is not None:
             rimg = reference_image.to(torch.float32).clamp(0, 1).cpu()
             rlab = torch.cat([_rgb_to_lab_torch(f.to(dev)[None, ..., :3]).cpu() for f in rimg])
-            ralpha, _ = _alpha(rimg, rlab, None)
+            ralpha, _ = _alpha(rimg, rlab, reference_mask)
             ref_pts = [rlab[i][ralpha[i] > 0.5].to(dev) for i in range(rlab.shape[0])]
         else:
             ref_pts = [lab[i][solid[i]].to(dev) for i in _parse_frames(reference_frames, n)]
