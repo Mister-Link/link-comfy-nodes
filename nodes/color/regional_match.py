@@ -1,4 +1,4 @@
-"""Regional (per-color-group) Lab color matching across animation frames.
+"""Animation Match Shade & Color: per-region Lab color + shading matching across frames.
 
 Purpose: some frames of a sequence (e.g. inpainted/regenerated ones) drift in
 color. This node pulls every frame back to the palette of the good frames so
@@ -18,8 +18,6 @@ a mask is connected.
 """
 from __future__ import annotations
 
-import re
-
 import torch
 
 from .hist_match import _lab_to_rgb_torch, _rgb_to_lab_torch
@@ -29,6 +27,13 @@ _REGIONS = 10
 _SOFTNESS = 6.0      # Lab blend width between color groups
 _BG_THRESHOLD = 12.0  # Lab distance from backdrop color to count as figure
 _PRIOR_PX = 1500.0   # groups with few pixels in a frame are trusted less (shrink to reference)
+
+# pass 2 (shading consistency across frames)
+_BANDS = 8           # horizontal bands over the figure's height (hat, hair, torso, skirt, legs...)
+_MATERIALS = 8       # material groups (light and shadow of one material stay together)
+_MAT_L_WEIGHT = 0.35 # how much lightness counts when grouping materials
+_QUANTILES = 21
+_MIN_PX = 12         # fewest pixels in a band/material cell to measure it
 
 
 def _corner_median(x: torch.Tensor) -> torch.Tensor:
@@ -58,25 +63,6 @@ def _alpha(img: torch.Tensor, lab: torch.Tensor, mask):
         return img[..., 3], True
     bgs = torch.stack([_corner_median(lab[i]) for i in range(b)])
     return ((lab - bgs[:, None, None, :]).norm(dim=-1) > _BG_THRESHOLD).float(), False
-
-
-def _parse_frames(spec: str, n: int):
-    spec = (spec or "").strip()
-    if not spec:
-        return list(range(n))
-    out = set()
-    for part in re.split(r"[,\s]+", spec):
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            out.update(range(int(a) - 1, int(b)))
-        else:
-            out.add(int(part) - 1)
-    out = sorted(i for i in out if 0 <= i < n)
-    if not out:
-        raise ValueError(f"reference_frames '{spec}' selects no frames (batch has {n}).")
-    return out
 
 
 def _sample(points, n, gen):
@@ -140,8 +126,91 @@ def _transfer(points, centers, mu_s, sd_s, mu_t, sd_t):
     return out
 
 
-class MatchColorsRegionalNode:
-    """Match every frame's colors to the palette of the good frames (or a reference image)."""
+def _interp(x, xp, fp):
+    """np.interp for 1-D torch tensors (xp ascending, clamps at the ends)."""
+    xp = torch.cummax(xp, 0).values
+    idx = torch.searchsorted(xp, x.contiguous()).clamp(1, xp.shape[0] - 1)
+    x0, x1 = xp[idx - 1], xp[idx]
+    y0, y1 = fp[idx - 1], fp[idx]
+    t = ((x - x0) / (x1 - x0).clamp(min=1e-6)).clamp(0, 1)
+    return y0 + t * (y1 - y0)
+
+
+def _shading_pass(labs, solids, toucheds, ref_idx, gen, dev):
+    """Make each frame's light/shadow distribution per (vertical band, material)
+    match the median over the reference frames. Fixes inpainted frames whose
+    average colors match but whose shading is flatter/darker. labs: list of
+    [H,W,3] Lab tensors on dev (modified copies returned)."""
+    n = len(labs)
+    w_l = torch.tensor([_MAT_L_WEIGHT, 1.0, 1.0], device=dev)
+    pts = torch.cat([_sample(labs[i][solids[i]], 20000, gen) for i in range(n) if solids[i].any()])
+    if pts.shape[0] < _MATERIALS * 10:
+        return labs
+    mats = _kmeans(pts * w_l, _MATERIALS, gen)
+    q = torch.linspace(0, 1, _QUANTILES, device=dev)
+    centers_b = (torch.arange(_BANDS, device=dev) + 0.5) / _BANDS
+
+    def weights(P, yrel):
+        d = torch.cdist(P * w_l, mats) ** 2
+        d = d - d.min(1, keepdim=True).values
+        wm = torch.exp(-d / (2 * _SOFTNESS ** 2))
+        wm = wm / wm.sum(1, keepdim=True)
+        wb = (1 - (yrel[:, None] - centers_b[None]).abs() * _BANDS).clamp(min=0)
+        wb = wb / wb.sum(1, keepdim=True).clamp(min=1e-9)
+        return wm, wb, d.argmin(1), (yrel * _BANDS).long().clamp(0, _BANDS - 1)
+
+    stats = torch.full((n, _BANDS, _MATERIALS, 3, _QUANTILES), float("nan"), device=dev)
+    cache = []
+    for i in range(n):
+        if not solids[i].any():
+            cache.append(None)
+            continue
+        rows = torch.nonzero(solids[i].any(1)).flatten()
+        y0, y1 = rows[0].float(), rows[-1].float() + 1
+        yy, xx = torch.nonzero(toucheds[i], as_tuple=True)
+        P = labs[i][yy, xx]
+        yrel = ((yy.float() - y0) / (y1 - y0)).clamp(0, 1)
+        wm, wb, hm, hb = weights(P, yrel)
+        solid_here = solids[i][yy, xx]
+        for b in range(_BANDS):
+            for k in range(_MATERIALS):
+                sel = P[(hb == b) & (hm == k) & solid_here]
+                if sel.shape[0] >= _MIN_PX:
+                    stats[i, b, k] = torch.quantile(sel, q, dim=0).T
+        cache.append((yy, xx, P, wm, wb))
+
+    ref = torch.nanmedian(stats[ref_idx], dim=0).values
+    out = []
+    for i in range(n):
+        lab = labs[i]
+        if cache[i] is None:
+            out.append(lab)
+            continue
+        yy, xx, P, wm, wb = cache[i]
+        acc = torch.zeros_like(P)
+        tot = torch.zeros(P.shape[0], 1, device=dev)
+        for b in range(_BANDS):
+            inb = wb[:, b] > 0
+            if not inb.any():
+                continue
+            Pb = P[inb]
+            for k in range(_MATERIALS):
+                w = (wb[inb, b] * wm[inb, k]).unsqueeze(1)
+                src, dst = stats[i, b, k], ref[b, k]
+                if torch.isnan(src).any() or torch.isnan(dst).any():
+                    mapped = Pb
+                else:
+                    mapped = torch.stack([_interp(Pb[:, c], src[c], dst[c]) for c in range(3)], 1)
+                acc[inb] += w * mapped
+                tot[inb] += w
+        new = lab.clone()
+        new[yy, xx] = acc / tot.clamp(min=1e-9)
+        out.append(new)
+    return out
+
+
+class AnimationMatchShadeColorNode:
+    """Match every frame's palette to a reference image and even out shading across frames."""
 
     RETURN_TYPES = ("IMAGE", "MASK")
     RETURN_NAMES = ("images", "mask")
@@ -155,10 +224,6 @@ class MatchColorsRegionalNode:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "reference_frames": ("STRING", {
-                    "default": "",
-                    "tooltip": "Only used when no reference_image is connected: frames with the correct "
-                               "colors, 1-based, e.g. '1-20' or '1-5, 9'. Empty = all frames (median)."}),
             },
             "optional": {
                 "mask": ("MASK", {"tooltip": "Alpha/mask from the loader (either convention). "
@@ -171,7 +236,7 @@ class MatchColorsRegionalNode:
             },
         }
 
-    def match(self, images, reference_frames="", mask=None, reference_image=None, reference_mask=None):
+    def match(self, images, mask=None, reference_image=None, reference_mask=None):
         out_device = images.device
         dev = torch.device("cuda") if torch.cuda.is_available() else images.device
         gen = torch.Generator(device=dev)
@@ -190,7 +255,7 @@ class MatchColorsRegionalNode:
             ralpha, _ = _alpha(rimg, rlab, reference_mask)
             ref_pts = [rlab[i][ralpha[i] > 0.5].to(dev) for i in range(rlab.shape[0])]
         else:
-            ref_pts = [lab[i][solid[i]].to(dev) for i in _parse_frames(reference_frames, n)]
+            ref_pts = [lab[i][solid[i]].to(dev) for i in range(n)]
 
         frame_pts = [lab[i][solid[i]].to(dev) for i in range(n)]
         sample = torch.cat([_sample(p, max(2000, 100000 // len(ref_pts)), gen) for p in ref_pts if len(p)]
@@ -204,9 +269,9 @@ class MatchColorsRegionalNode:
         mu_r = torch.stack([s[1] for s in rs]).median(dim=0).values
         sd_r = torch.stack([s[2] for s in rs]).median(dim=0).values
 
-        frames = []
+        new_labs = []
         for i in range(n):
-            rgb = img[i, ..., :3].to(dev)
+            f_lab = lab[i].to(dev)
             m = touched[i].to(dev)
             if frame_pts[i].shape[0]:
                 w, mu_f, sd_f = _stats(frame_pts[i], centers)
@@ -214,10 +279,23 @@ class MatchColorsRegionalNode:
                 t = w / (w + _PRIOR_PX)
                 mu_f = t * mu_f + (1 - t) * mu_r
                 sd_f = t * sd_f + (1 - t) * sd_r
-                moved = _transfer(lab[i].to(dev)[m], centers, mu_f, sd_f, mu_r, sd_r)
-                rgb = rgb.clone()
-                rgb[m] = _lab_to_rgb_torch(moved)
+                f_lab = f_lab.clone()
+                f_lab[m] = _transfer(f_lab[m], centers, mu_f, sd_f, mu_r, sd_r)
+            new_labs.append(f_lab)
+
+        # pass 2: even out light/shadow per body band across frames
+        if n > 2:
+            ref_idx = list(range(n))   # median over all frames: a few bad frames don't count
+            new_labs = _shading_pass(new_labs, [solid[i].to(dev) for i in range(n)],
+                                     [touched[i].to(dev) for i in range(n)], ref_idx, gen, dev)
+
+        frames = []
+        for i in range(n):
+            rgb = img[i, ..., :3].to(dev).clone()
+            m = touched[i].to(dev)
+            rgb[m] = _lab_to_rgb_torch(new_labs[i][m])
             frames.append(rgb.cpu())
+            new_labs[i] = None
         rgb = torch.stack(frames)
         out = torch.cat([rgb, alpha[..., None]], dim=-1) if has_alpha else rgb
         comfy_mask = 1 - alpha if has_alpha else torch.zeros_like(alpha)
