@@ -4,6 +4,7 @@ from .color import (
     ApplyPaletteNode,
     ColorParserNode,
     FarthestColorNode,
+    MatchColorsRegionalNode,
     MatchColorsToReferenceNode,
 )
 from .image import (
