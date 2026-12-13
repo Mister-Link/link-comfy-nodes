@@ -1,0 +1,282 @@
+"""Kimodo (NVIDIA kinematic motion diffusion) nodes for ComfyUI.
+
+Kimodo pins transformers==5.1.0, so it cannot be imported inside the ComfyUI
+process. Generation runs in a persistent worker (kimodo_worker.py) started
+with a separate venv; the worker keeps the model loaded and exits by itself
+after an idle period (KIMODO_IDLE_SECONDS, default 900) to free VRAM.
+
+Setup (one-off, on the ComfyUI host):
+  python3.12 -m venv ~/kimodo-venv          # or set KIMODO_PYTHON
+  ~/kimodo-venv/bin/pip install torch cmake pybind11 setuptools
+  PATH=~/kimodo-venv/bin:$PATH ~/kimodo-venv/bin/pip install --no-build-isolation \
+      "kimodo @ git+https://github.com/nv-tlabs/kimodo.git"
+  Text encoder (ungated Llama mirror) in models/kimodo/text_encoders/:
+    NousResearch/Meta-Llama-3-8B-Instruct
+    McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp   (adapter_config.json
+        base_model_name_or_path patched to the local Nous path above)
+    McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised
+  The nvidia/Kimodo-SOMA-RP-v1.2 checkpoint downloads to the HF cache on first use.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import folder_paths
+except ImportError:  # pragma: no cover - outside ComfyUI
+    folder_paths = None
+
+ROOT = Path(__file__).resolve().parent
+MODEL_NAME = "Kimodo-SOMA-RP-v1.2"
+KIMODO_PYTHON = os.environ.get("KIMODO_PYTHON", str(Path.home() / "kimodo-venv" / "bin" / "python"))
+_MODELS_DIR = Path(folder_paths.models_dir) if folder_paths else ROOT.parents[3] / "models"
+TEXT_ENCODERS_DIR = os.environ.get("KIMODO_TEXT_ENCODERS_DIR", str(_MODELS_DIR / "kimodo" / "text_encoders"))
+PATH_SHAPES = ["none", "static", "straight", "left", "right", "s_curve", "zigzag"]
+
+# SOMA-30 joint order (kimodo somaskel30) -> SMPL-22 order of the FBX template.
+SOMA30_FOR_SMPL22 = [0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29, 4, 10, 16, 6, 11, 17, 12, 18, 13, 19]
+
+
+@dataclass
+class KimodoMotionData:
+    text: str
+    seed: int
+    fps: float
+    xyz: np.ndarray  # [T, 30, 3] joint positions, metres, Y-up
+    bones: list
+    root_positions: np.ndarray  # [T, 3]
+    global_rot_mats: np.ndarray  # [T, 30, 3, 3]
+    foot_contacts: np.ndarray
+
+
+class _Worker:
+    """One long-lived Kimodo process, restarted on demand."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+
+    def _start(self):
+        if not Path(KIMODO_PYTHON).exists():
+            raise RuntimeError(f"Kimodo venv python not found at {KIMODO_PYTHON} (set KIMODO_PYTHON)")
+        env = dict(os.environ)
+        env.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
+        env["TEXT_ENCODERS_DIR"] = TEXT_ENCODERS_DIR
+        env["TEXT_ENCODER_MODE"] = "local"
+        env["LOCAL_CACHE"] = "True"
+        env.pop("PYTHONPATH", None)
+        self.proc = subprocess.Popen(
+            [KIMODO_PYTHON, "-I", "-u", str(ROOT / "kimodo_worker.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # inherit: worker logs land in the ComfyUI log
+            text=True,
+            env=env,
+            cwd=str(ROOT),
+        )
+        hello = self.proc.stdout.readline()
+        if not hello:
+            raise RuntimeError("Kimodo worker failed to start (see ComfyUI log)")
+
+    def request(self, payload: dict) -> dict:
+        with self.lock:
+            for attempt in range(2):
+                if self.proc is None or self.proc.poll() is not None:
+                    self._start()
+                try:
+                    self.proc.stdin.write(json.dumps(payload) + "\n")
+                    self.proc.stdin.flush()
+                    line = self.proc.stdout.readline()
+                except (BrokenPipeError, OSError):
+                    line = ""
+                if line:
+                    return json.loads(line)
+                # The worker exited (idle timeout race or crash): retry once.
+                self.proc = None
+            raise RuntimeError("Kimodo worker died during generation (see ComfyUI log)")
+
+
+_WORKER = _Worker()
+
+
+def _path(shape: str, length: float, amplitude: float):
+    """(frame_fraction, x, z) root waypoints; Kimodo faces +Z at frame 0."""
+    if shape == "none":
+        return []
+    t = np.linspace(0.0, 1.0, 5)
+    amp = float(amplitude)
+    z = float(length) * t
+    if shape == "static":
+        x = np.zeros_like(t)
+        z = np.zeros_like(t)
+    elif shape == "straight":
+        x = np.zeros_like(t)
+    elif shape == "left":
+        x = amp * t * t  # +X is the character's left when facing +Z
+    elif shape == "right":
+        x = -amp * t * t
+    elif shape == "s_curve":
+        x = amp * (0.5 * (np.tanh(4.0 * (t - 0.5)) + 1.0))
+    elif shape == "zigzag":
+        x = amp * np.array([0.0, 1.0, -1.0, 1.0, 0.0])
+    else:
+        raise ValueError(f"Unknown path shape: {shape}")
+    return [[float(f), float(xi), float(zi)] for f, xi, zi in zip(t, x, z)]
+
+
+def _safe_stem(text: str) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip()).strip("_")
+    return (stem or "motion")[:48]
+
+
+class KimodoGenerate:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
+                "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5,
+                                       "tooltip": "Seconds (30 fps)."}),
+                "path_shape": (PATH_SHAPES, {"default": "none",
+                                             "tooltip": "Optional root path on the ground. none = model decides."}),
+                "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1,
+                                          "tooltip": "Metres travelled along the path (curves bend 35% of this sideways)."}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF}),
+                "text_guidance": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 6.0, "step": 0.1,
+                                            "tooltip": "How hard it pushes toward the prompt. Lower = calmer, "
+                                                       "less exaggerated motion; higher = more literal/stylised."}),
+            }
+        }
+
+    RETURN_TYPES = ("KIMODO_MOTION",)
+    RETURN_NAMES = ("motion",)
+    FUNCTION = "generate"
+    CATEGORY = "Motion/Kimodo"
+
+    def generate(self, text, duration, path_shape, path_length, seed, text_guidance):
+        out_dir = Path(tempfile.mkdtemp(prefix="kimodo_"))
+        out_path = out_dir / "motion.npz"
+        t0 = time.time()
+        resp = _WORKER.request({
+            "model": MODEL_NAME,
+            "prompt": text.strip(),
+            "duration": float(duration),
+            "seed": int(seed),
+            "steps": 100,
+            "cfg_text": float(text_guidance),
+            "cfg_constraint": 2.0,
+            "postprocess": True,
+            "waypoints": _path(path_shape, path_length, 0.35 * float(path_length)),
+            "out": str(out_path),
+        })
+        if not resp.get("ok"):
+            raise RuntimeError(f"Kimodo generation failed: {resp.get('error')}")
+        with np.load(out_path) as d:
+            data = {k: d[k] for k in d.files}
+        try:
+            out_path.unlink()
+            out_dir.rmdir()
+        except OSError:
+            pass
+        parents = data["parents"].tolist()
+        print(f"[Kimodo] {resp['frames']} frames in {time.time() - t0:.1f}s: {text.strip()[:60]!r}", flush=True)
+        return (
+            KimodoMotionData(
+                text=text.strip(),
+                seed=int(seed),
+                fps=float(data["fps"][0]),
+                xyz=data["posed_joints"].astype(np.float32),
+                bones=[(int(p), int(c)) for c, p in enumerate(parents) if p >= 0],
+                root_positions=data["root_positions"].astype(np.float32),
+                global_rot_mats=data["global_rot_mats"].astype(np.float32),
+                foot_contacts=data["foot_contacts"],
+            ),
+        )
+
+
+class KimodoPreviewAnimation:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"motion": ("KIMODO_MOTION",)}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "preview"
+    CATEGORY = "Motion/Kimodo"
+    OUTPUT_NODE = True
+
+    def preview(self, motion: KimodoMotionData):
+        motion_json = {
+            "xyz": np.round(motion.xyz, 4).reshape(-1).tolist(),
+            "num_frames": int(motion.xyz.shape[0]),
+            "num_joints": int(motion.xyz.shape[1]),
+            "fps": float(motion.fps),
+            "text": motion.text,
+            "bones": motion.bones,
+        }
+        return {"ui": {"motion_data": [json.dumps(motion_json)]}, "result": ()}
+
+
+class KimodoExportFBX:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "motion": ("KIMODO_MOTION",),
+                "filename_prefix": ("STRING", {"default": "kimodo_motion"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("fbx_path",)
+    FUNCTION = "export"
+    CATEGORY = "Motion/Kimodo"
+    OUTPUT_NODE = True
+
+    def export(self, motion: KimodoMotionData, filename_prefix: str):
+        rot_matrices = motion.global_rot_mats[:, SOMA30_FOR_SMPL22]
+        out_root = Path(folder_paths.get_output_directory()) if folder_paths else ROOT / "output"
+        output_dir = out_root / "kimodo"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        filename = (f"{_safe_stem(filename_prefix)}_{int(motion.seed)}_"
+                    f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.fbx")
+        output_path = output_dir / filename
+
+        # FBX SDK can segfault at interpreter shutdown: run it in a short-lived process.
+        with tempfile.TemporaryDirectory(prefix="kimodo_fbx_") as work_dir:
+            motion_path = Path(work_dir) / "motion.npz"
+            np.savez(
+                motion_path,
+                rotations=np.asarray(rot_matrices, dtype=np.float32),
+                translations=np.asarray(motion.root_positions, dtype=np.float32),
+                fps=np.asarray([float(motion.fps)], dtype=np.float32),
+            )
+            worker = subprocess.run(
+                [sys.executable, str(ROOT / "kimodo_fbx_worker.py"), str(motion_path), str(output_path)],
+                capture_output=True, text=True, timeout=180,
+            )
+        if worker.stdout:
+            print(worker.stdout.rstrip(), flush=True)
+        if worker.stderr:
+            print(worker.stderr.rstrip(), file=sys.stderr, flush=True)
+        if worker.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
+            raise RuntimeError(f"FBX export failed: {output_path}")
+        relative = output_path.relative_to(out_root)
+        href = f"/view?filename={relative.name}&subfolder={relative.parent.as_posix()}&type=output"
+        print(f"[Kimodo] Wrote FBX {output_path}", flush=True)
+        return {
+            "ui": {"text": [f'<a href="{href}" download="{filename}">Download: {filename}</a>']},
+            "result": (str(output_path),),
+        }

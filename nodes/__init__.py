@@ -30,6 +30,9 @@ from .motion import (
     HybridMaMoMaskGenerate,
     HybridMaMoMaskLoader,
     HybridMaMoMaskPreviewAnimation,
+    KimodoExportFBX,
+    KimodoGenerate,
+    KimodoPreviewAnimation,
 )
 from .pixel_art.node import ConvertToPixelArt
 from .pixel_art.studio import PixelArtStudioNode
@@ -75,6 +78,9 @@ __all__ = [
     "HybridMaMoMaskGenerate",
     "HybridMaMoMaskPreviewAnimation",
     "HybridMaMoMaskExportFBX",
+    "KimodoGenerate",
+    "KimodoPreviewAnimation",
+    "KimodoExportFBX",
     "AutoCropperNode",
     "BatchImageSave",
     "ColorParserNode",
