@@ -32,7 +32,8 @@ _PRIOR_PX = 1500.0   # groups with few pixels in a frame are trusted less (shrin
 _BANDS = 8           # horizontal bands over the figure's height (hat, hair, torso, skirt, legs...)
 _MATERIALS = 8       # material groups (light and shadow of one material stay together)
 _MAT_L_WEIGHT = 0.35 # how much lightness counts when grouping materials
-_QUANTILES = 21
+_QUANTILES = 19     # 5th..95th percentile; extremes (specular highlights, outlines) aren't matched
+_MAX_SHIFT = 6.0    # most a pixel's lightness may move in pass 2 (Lab L units)
 _MIN_PX = 12         # fewest pixels in a band/material cell to measure it
 
 
@@ -147,7 +148,7 @@ def _shading_pass(labs, solids, toucheds, ref_idx, gen, dev):
     if pts.shape[0] < _MATERIALS * 10:
         return labs
     mats = _kmeans(pts * w_l, _MATERIALS, gen)
-    q = torch.linspace(0, 1, _QUANTILES, device=dev)
+    q = torch.linspace(0.05, 0.95, _QUANTILES, device=dev)
     centers_b = (torch.arange(_BANDS, device=dev) + 0.5) / _BANDS
 
     def weights(P, yrel):
@@ -200,7 +201,11 @@ def _shading_pass(labs, solids, toucheds, ref_idx, gen, dev):
                 if torch.isnan(src).any() or torch.isnan(dst).any():
                     mapped = Pb
                 else:
-                    mapped = torch.stack([_interp(Pb[:, c], src[c], dst[c]) for c in range(3)], 1)
+                    # lightness only, as a bounded offset: hue/chroma are pass 1's job,
+                    # and unbounded quantile stretching turns faint sheen into glare
+                    shift = _interp(Pb[:, 0], src[0], dst[0] - src[0]).clamp(-_MAX_SHIFT, _MAX_SHIFT)
+                    mapped = Pb.clone()
+                    mapped[:, 0] = Pb[:, 0] + shift
                 acc[inb] += w * mapped
                 tot[inb] += w
         new = lab.clone()
