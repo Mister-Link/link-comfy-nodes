@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import torch
 
@@ -90,8 +91,9 @@ class WANLoopBridge:
                         "max": 9998,
                         "step": 1,
                         "tooltip": (
-                            "Number of generated frames inserted into the skipped seam; "
-                            "sampler-only padding is added separately when needed for a WAN-valid segment."
+                            "Number of generated frames inserted into the skipped seam. Use a multiple "
+                            "of 4: WAN generates in 4-frame groups, and a group shared with context "
+                            "frames makes the last generated frame copy the frame after the seam."
                         ),
                     },
                 ),
@@ -183,9 +185,22 @@ class WANLoopBridge:
             + insert_frames
             + context_after_frames
         )
-        segment_padding_count = (1 - base_segment_count) % 4
-        padding_before_count = (segment_padding_count + 1) // 2
-        padding_after_count = segment_padding_count // 2
+        # WAN's VAE packs frames as [1] + groups of 4. A generated frame that
+        # shares a group with fixed context frames gets pinned to them (it
+        # comes out as a near-copy of the neighbouring context frame). Pad the
+        # front so the generated window starts on a group boundary; when
+        # insert_frames is a multiple of 4 it then also ends on one.
+        padding_before_count = (1 - context_before_frames) % 4
+        padding_after_count = (1 - (padding_before_count + base_segment_count)) % 4
+        segment_padding_count = padding_before_count + padding_after_count
+        if insert_frames % 4 != 0:
+            logging.warning(
+                "WAN Loop Bridge: insert_frames=%d is not a multiple of 4, so the last "
+                "generated latent group also contains fixed context frames; the final "
+                "generated frame(s) will tend to copy the first frame after the seam. "
+                "Use insert_frames 4/8/12... (adjust skip_* to keep the length).",
+                insert_frames,
+            )
 
         def _padding_slice(start: int, end: int, count: int, fallback: torch.Tensor):
             if count < 1:
@@ -204,7 +219,6 @@ class WANLoopBridge:
             )
 
         # Keep sampler-only padding unmasked and outside the requested context.
-        # If padding is odd, the beginning receives the extra frame.
         padding_before = _padding_slice(
             keep_end - context_before_frames - padding_before_count,
             keep_end - context_before_frames,
