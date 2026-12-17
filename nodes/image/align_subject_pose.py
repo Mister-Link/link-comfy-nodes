@@ -235,17 +235,21 @@ class AlignSubjectPoseNode:
         return aligned.clip(0.0, 1.0).astype(np.float32), warped_mask > 0.05, edge_color
 
     @staticmethod
-    def _padded_box(boxes: list[tuple[int, int, int, int]], pad_factor: float):
+    def _padded_box(subject_boxes, pose_boxes, pad_factor: float):
         """One crop box for the whole batch, plus a uniform margin.
 
-        Consensus over frames: each edge is the 10th/90th percentile of the
-        per-frame content edges (outermost 10% of frames may poke out; with
-        few frames this is close to their union). margin = pad_factor * 0.5 *
-        sqrt(box area): the same pixel count on every side, scaled to the size.
+        Always contains every subject in full. For the poses it's a consensus:
+        each edge is the 10th/90th percentile of the per-frame skeleton edges,
+        so a rare outlier frame doesn't shrink everything (with few frames this
+        is close to their union). margin = pad_factor * 0.5 * sqrt(box area):
+        the same pixel count on every side, scaled to the content size.
         """
-        b = np.array(boxes, dtype=np.float64)
-        x0, y0 = np.percentile(b[:, 0], 10), np.percentile(b[:, 1], 10)
-        x1, y1 = np.percentile(b[:, 2], 90), np.percentile(b[:, 3], 90)
+        s = np.array(subject_boxes, dtype=np.float64)
+        p = np.array(pose_boxes, dtype=np.float64)
+        x0 = min(s[:, 0].min(), np.percentile(p[:, 0], 10))
+        y0 = min(s[:, 1].min(), np.percentile(p[:, 1], 10))
+        x1 = max(s[:, 2].max(), np.percentile(p[:, 2], 90))
+        y1 = max(s[:, 3].max(), np.percentile(p[:, 3], 90))
         margin = float(pad_factor) * 0.5 * np.sqrt((x1 - x0 + 1) * (y1 - y0 + 1))
         return tuple(int(round(v)) for v in (x0 - margin, y0 - margin, x1 + margin, y1 + margin))
 
@@ -372,16 +376,37 @@ class AlignSubjectPoseNode:
             ]
             transforms[s_index] = tuple(np.median(np.array(candidates), axis=0))
 
-        canvas_h, canvas_w = poses[0].shape[:2]
+        # Work canvas = the pose frame grown to hold every transformed subject in
+        # full (a hat sticking out above the skeleton frame must not be clipped).
+        pose_h, pose_w = poses[0].shape[:2]
+        ext_x0, ext_y0, ext_x1, ext_y1 = 0, 0, pose_w - 1, pose_h - 1
+        for s_index, (scale, off_x, off_y) in transforms.items():
+            sx0, sy0, sx1, sy1 = self._bbox(subject_anchors[s_index][3])
+            ext_x0 = min(ext_x0, int(np.floor(scale * sx0 + off_x)) - 2)
+            ext_y0 = min(ext_y0, int(np.floor(scale * sy0 + off_y)) - 2)
+            ext_x1 = max(ext_x1, int(np.ceil(scale * (sx1 + 1) + off_x)) + 2)
+            ext_y1 = max(ext_y1, int(np.ceil(scale * (sy1 + 1) + off_y)) + 2)
+        canvas_w, canvas_h = ext_x1 - ext_x0 + 1, ext_y1 - ext_y0 + 1
         warped = {
-            s: self._warp(subjects[s], subject_anchors[s][3], transforms[s], canvas_w, canvas_h)
+            s: self._warp(
+                subjects[s], subject_anchors[s][3],
+                (transforms[s][0], transforms[s][1] - ext_x0, transforms[s][2] - ext_y0),
+                canvas_w, canvas_h,
+            )
             for s in transforms
         }
-        boxes = [
-            self._bbox(warped[s][1] | self._pose_mask(poses[p]))
-            for s, p in pairs if pose_anchors[p] is not None
+        poses = [
+            self._crop_with_fill(pose, ext_x0, ext_y0, ext_x1, ext_y1, self._edge_color(pose))
+            for pose in poses
         ]
-        x0, y0, x1, y1 = self._padded_box(boxes, float(pad_factor))
+
+        # Crop box: every subject in full, plus where most pose frames have content.
+        subject_boxes = [self._bbox(warped[s][1]) for s in warped]
+        pose_boxes = [
+            self._bbox(self._pose_mask(pose))
+            for pose, anchors in zip(poses, pose_anchors) if anchors is not None
+        ]
+        x0, y0, x1, y1 = self._padded_box(subject_boxes, pose_boxes, float(pad_factor))
 
         # One aligned output per subject image, one pose output per pose frame
         # (all cropped with the shared box).
