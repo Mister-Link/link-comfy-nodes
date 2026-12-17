@@ -127,7 +127,7 @@ app.registerExtension({
       const btn = document.createElement("button");
       btn.className = "p-button p-component p-button-icon-only p-button-text side-bar-button p-button-secondary workflow-checker-button";
       btn.type = "button";
-      btn.title = "Models Used in Workflow";
+      btn.title = "Models used in workflow";
       btn.setAttribute("aria-label", "Models Used in Workflow");
       btn.setAttribute("data-pc-name", "button");
       btn.setAttribute("data-p-disabled", "false");
@@ -135,22 +135,19 @@ app.registerExtension({
       btn.setAttribute("data-pd-tooltip", "true");
       btn.style.width = "100%";
       
+      // Icon only, no label.
       btn.innerHTML = `
         <div data-v-179455cd="" class="side-bar-button-content">
           <i data-v-179455cd="" class="pi pi-box side-bar-button-icon"></i>
-          <span data-v-179455cd="" class="side-bar-button-label">Models</span>
         </div>
-        <span class="p-button-label" data-pc-section="label">&nbsp;</span>
       `;
-      
+
       btn.onclick = toggleWindow;
 
+      // Last in the sidebar's icon list (the list the Templates button lives in).
       const templateBtn = sidebar.querySelector(".templates-tab-button");
-      if (templateBtn?.nextSibling) {
-        sidebar.insertBefore(btn, templateBtn.nextSibling);
-      } else {
-        sidebar.appendChild(btn);
-      }
+      const list = templateBtn?.parentElement || sidebar;
+      list.appendChild(btn);
     }
 
     const observer = new MutationObserver(() => {
