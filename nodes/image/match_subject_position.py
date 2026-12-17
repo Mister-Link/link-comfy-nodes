@@ -41,6 +41,14 @@ def _subject_mask(img: torch.Tensor, threshold: float, border: int) -> torch.Ten
     return (rgb - bg).abs().amax(dim=-1) > threshold
 
 
+def _anchor_x(mask: torch.Tensor, how: str) -> float:
+    """x of the subject's center of mass, or of its lowest rows (the feet)."""
+    ys, xs = torch.nonzero(mask, as_tuple=True)
+    if how == "feet":
+        xs = xs[ys >= ys.max() - max(2, mask.shape[0] // 100)]
+    return xs.float().mean().item()
+
+
 def _bbox(mask: torch.Tensor, min_pixels: int):
     """(x0, y0, x1, y1), exclusive ends, ignoring rows/columns with < min_pixels hits."""
     rows = torch.nonzero(mask.sum(dim=1) >= min_pixels).flatten()
@@ -68,19 +76,22 @@ class MatchSubjectPositionNode:
             "required": {
                 "master": ("IMAGE", {"tooltip": "Reference: its subject box is the target."}),
                 "slave": ("IMAGE", {"tooltip": "Image whose subject is moved and scaled."}),
-                "fit": (["contain", "match_height", "match_width"], {
-                    "default": "contain",
-                    "tooltip": "contain: largest size that fits inside the master box. "
-                               "match_height / match_width: same height or width as the master "
-                               "subject, even if the other side overflows.",
+                "fit": (["match_height", "contain", "match_width"], {
+                    "default": "match_height",
+                    "tooltip": "match_height: same head-to-feet height as the master subject (best "
+                               "for characters; a wide pose like a kicked leg doesn't shrink it). "
+                               "contain: largest size that fits inside the master's box. "
+                               "match_width: same width as the master subject.",
                 }),
                 "vertical_align": (["bottom", "center", "top"], {
                     "default": "bottom",
                     "tooltip": "Where the slave sits in the master box when there is spare height.",
                 }),
-                "horizontal_align": (["center", "left", "right"], {
-                    "default": "center",
-                    "tooltip": "Where the slave sits in the master box when there is spare width.",
+                "horizontal_align": (["center_of_mass", "feet", "center", "left", "right"], {
+                    "default": "center_of_mass",
+                    "tooltip": "center_of_mass: line up the two subjects' average x (bodies overlap). "
+                               "feet: line up the x of their lowest points. center / left / right: "
+                               "position within the master's bounding box.",
                 }),
                 "output_size": (["master", "slave"], {
                     "default": "master",
@@ -152,9 +163,14 @@ class MatchSubjectPositionNode:
                 scale = min(tw / cw, th / ch)
             nw, nh = max(1, round(cw * scale)), max(1, round(ch * scale))
 
-            ax = {"left": 0.0, "center": 0.5, "right": 1.0}[horizontal_align]
             ay = {"top": 0.0, "center": 0.5, "bottom": 1.0}[vertical_align]
-            px = round(tx0 + (tw - nw) * ax)
+            if horizontal_align in ("center_of_mass", "feet"):
+                m_x = _anchor_x(m_mask, horizontal_align) * kx
+                s_x = _anchor_x(s_mask, horizontal_align) - s_box[0]
+                px = round(m_x - s_x * scale)
+            else:
+                ax = {"left": 0.0, "center": 0.5, "right": 1.0}[horizontal_align]
+                px = round(tx0 + (tw - nw) * ax)
             py = round(ty0 + (th - nh) * ay)
 
             crop = s_img[s_box[1]:s_box[3], s_box[0]:s_box[2]]
