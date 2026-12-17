@@ -79,7 +79,10 @@ class AlignSubjectPoseNode:
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.01,
-                        "tooltip": "Extra margin around the combined pose/subject content. 0 = tight crop.",
+                        "tooltip": "Margin around the combined pose/subject content, the same number of "
+                                   "pixels on every side and scaled to the content's size: "
+                                   "pad_factor x half the square root of its area. 0 = tight crop, "
+                                   "1 = maximum. The canvas grows if needed, so padding is never cut off.",
                     },
                 ),
             }
@@ -175,7 +178,7 @@ class AlignSubjectPoseNode:
     @classmethod
     def _align_one(
         cls, subject: np.ndarray, pose: np.ndarray
-    ) -> tuple[np.ndarray, float, np.ndarray]:
+    ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
         subject_mask = cls._foreground_mask(subject)
         pose_mask = cls._pose_mask(pose)
         subject_face_x, subject_face_y = cls._subject_face_anchor(subject)
@@ -219,6 +222,7 @@ class AlignSubjectPoseNode:
             aligned.clip(0.0, 1.0).astype(np.float32),
             float(scale),
             warped_mask > 0.05,
+            edge_color,
         )
 
     @classmethod
@@ -228,22 +232,40 @@ class AlignSubjectPoseNode:
         pose: np.ndarray,
         subject_mask: np.ndarray,
         pad_factor: float,
+        subject_fill: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Crop to the subject+pose content plus a uniform margin.
+
+        margin = pad_factor * 0.5 * sqrt(content_width * content_height): the
+        same pixel count on every side, proportional to the content's size.
+        The crop may extend past the canvas; that area is filled with each
+        image's background color instead of being clipped away.
+        """
         pose_mask = cls._pose_mask(pose)
-        combined = subject_mask | pose_mask
-        x0, y0, x1, y1 = cls._bbox(combined)
+        x0, y0, x1, y1 = cls._bbox(subject_mask | pose_mask)
         content_width = x1 - x0 + 1
         content_height = y1 - y0 + 1
-        pad_x = int(round(content_width * float(pad_factor)))
-        pad_y = int(round(content_height * float(pad_factor)))
-        x0 = max(0, x0 - pad_x)
-        y0 = max(0, y0 - pad_y)
-        x1 = min(aligned.shape[1] - 1, x1 + pad_x)
-        y1 = min(aligned.shape[0] - 1, y1 + pad_y)
+        margin = int(round(float(pad_factor) * 0.5 * np.sqrt(content_width * content_height)))
+        x0, y0, x1, y1 = x0 - margin, y0 - margin, x1 + margin, y1 + margin
+        pose_fill = cls._edge_color(pose)
         return (
-            aligned[y0 : y1 + 1, x0 : x1 + 1],
-            pose[y0 : y1 + 1, x0 : x1 + 1],
+            cls._crop_with_fill(aligned, x0, y0, x1, y1, subject_fill),
+            cls._crop_with_fill(pose, x0, y0, x1, y1, pose_fill),
         )
+
+    @staticmethod
+    def _crop_with_fill(
+        image: np.ndarray, x0: int, y0: int, x1: int, y1: int, fill: np.ndarray
+    ) -> np.ndarray:
+        """image[y0:y1+1, x0:x1+1], where out-of-bounds pixels are `fill`."""
+        height, width = image.shape[:2]
+        out = np.empty((y1 - y0 + 1, x1 - x0 + 1, image.shape[2]), dtype=image.dtype)
+        out[:] = fill
+        sx0, sy0 = max(0, x0), max(0, y0)
+        sx1, sy1 = min(width - 1, x1), min(height - 1, y1)
+        if sx1 >= sx0 and sy1 >= sy0:
+            out[sy0 - y0 : sy1 - y0 + 1, sx0 - x0 : sx1 - x0 + 1] = image[sy0 : sy1 + 1, sx0 : sx1 + 1]
+        return out
 
     @staticmethod
     def _snap_dimensions(width: int, height: int, divisible_by: int) -> tuple[int, int]:
@@ -297,24 +319,6 @@ class AlignSubjectPoseNode:
         )
         return resized.squeeze(0).permute(1, 2, 0).detach().cpu().numpy().clip(0.0, 1.0)
 
-    @staticmethod
-    def _scale_exact(
-        image: np.ndarray,
-        width: int,
-        height: int,
-        device_name: str,
-    ) -> np.ndarray:
-        """Match FluxKontextImageScale's exact lanczos/center scaling step."""
-        device = (
-            model_management.get_torch_device()
-            if device_name == "gpu"
-            else torch.device("cpu")
-        )
-        tensor = torch.from_numpy(image).to(device=device, dtype=torch.float32)
-        tensor = tensor.permute(2, 0, 1).unsqueeze(0)
-        scaled = common_upscale(tensor, width, height, "lanczos", crop="center")
-        return scaled.squeeze(0).permute(1, 2, 0).detach().cpu().numpy().clip(0.0, 1.0)
-
     def align_subject_pose(
         self,
         subject_image: torch.Tensor,
@@ -338,46 +342,34 @@ class AlignSubjectPoseNode:
         subjects = subject_image.detach().float().cpu().numpy()
         poses = pose_image.detach().float().cpu().numpy()
         batch_size = max(subjects.shape[0], poses.shape[0])
-        aligned_outputs = []
-        pose_outputs = []
-        prepared_aspects = []
-        scales = []
 
+        # 1. align each subject onto its pose, 2. crop to content + margin,
+        # 3. pick the output size (Flux size from the padded aspect, if asked),
+        # 4. resize into it. Nothing is cropped after the margin is added.
+        padded = []
+        scales = []
         for index in range(batch_size):
             subject = subjects[index % subjects.shape[0]]
             pose = poses[index % poses.shape[0]]
-            aligned, scale, aligned_mask = self._align_one(subject, pose)
-            aligned, pose = self._apply_pad_factor(
-                aligned, pose, aligned_mask, float(pad_factor)
-            )
-            prepared_aspects.append(aligned.shape[1] / aligned.shape[0])
-            aligned_outputs.append(
-                self._resize_pad_edge_pixel(
-                    aligned, width, height, upscale_method, device
-                )
-            )
-            pose_outputs.append(
-                self._resize_pad_edge_pixel(
-                    pose, width, height, upscale_method, device
-                )
+            aligned, scale, aligned_mask, fill = self._align_one(subject, pose)
+            padded.append(
+                self._apply_pad_factor(aligned, pose, aligned_mask, float(pad_factor), fill)
             )
             scales.append(scale)
 
         if flux_dimensions:
-            padded_aspect = float(np.mean(prepared_aspects))
-            flux_width, flux_height = min(
+            padded_aspect = float(np.mean([a.shape[1] / a.shape[0] for a, _ in padded]))
+            width, height = min(
                 FLUX_KONTEXT_RESOLUTIONS,
                 key=lambda item: abs(padded_aspect - item[0] / item[1]),
             )
-            aligned_outputs = [
-                self._scale_exact(image, flux_width, flux_height, device)
-                for image in aligned_outputs
-            ]
-            pose_outputs = [
-                self._scale_exact(image, flux_width, flux_height, device)
-                for image in pose_outputs
-            ]
-            width, height = flux_width, flux_height
+
+        aligned_outputs = [
+            self._resize_pad_edge_pixel(a, width, height, upscale_method, device) for a, _ in padded
+        ]
+        pose_outputs = [
+            self._resize_pad_edge_pixel(p, width, height, upscale_method, device) for _, p in padded
+        ]
 
         aligned_tensor = torch.from_numpy(np.stack(aligned_outputs, axis=0)).float()
         pose_tensor = torch.from_numpy(np.stack(pose_outputs, axis=0)).float()
