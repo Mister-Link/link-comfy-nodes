@@ -1,21 +1,22 @@
 """Kimodo (NVIDIA kinematic motion diffusion) nodes for ComfyUI.
 
-Kimodo pins transformers==5.1.0, so it cannot be imported inside the ComfyUI
-process. Generation runs in a persistent worker (kimodo_worker.py) started
-with a separate venv; the worker keeps the model loaded and exits by itself
-after an idle period (KIMODO_IDLE_SECONDS, default 900) to free VRAM.
+Generation runs in a persistent worker process (kimodo_worker.py) that keeps the
+model loaded and exits by itself after an idle period (KIMODO_IDLE_SECONDS,
+default 900) to free VRAM.
 
-Setup (one-off, on the ComfyUI host):
-  python3.12 -m venv ~/kimodo-venv          # or set KIMODO_PYTHON
-  ~/kimodo-venv/bin/pip install torch cmake pybind11 setuptools
-  PATH=~/kimodo-venv/bin:$PATH ~/kimodo-venv/bin/pip install --no-build-isolation \
-      "kimodo @ git+https://github.com/nv-tlabs/kimodo.git"
-  Text encoder (ungated Llama mirror) in models/kimodo/text_encoders/:
+Worker Python: KIMODO_PYTHON if set, else ~/kimodo-venv/bin/python if it exists
+(the ai box: separate venv on transformers 5.1.0, Kimodo's own pin), else
+ComfyUI's interpreter. The vast image installs kimodo into ComfyUI's venv with
+--no-deps; it runs on transformers 4.57.
+
+Models download on the first Kimodo Generate, not at install time (~16 GB):
+  models/kimodo/text_encoders/ (ungated Llama mirror, no HF login needed):
     NousResearch/Meta-Llama-3-8B-Instruct
     McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp   (adapter_config.json
-        base_model_name_or_path patched to the local Nous path above)
+        base_model_name_or_path is rewritten to the local Nous path; the
+        original is kept as adapter_config.orig.json)
     McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised
-  The nvidia/Kimodo-SOMA-RP-v1.2 checkpoint downloads to the HF cache on first use.
+  nvidia/Kimodo-SOMA-RP-v1.2 goes to the HF cache.
 """
 
 from __future__ import annotations
@@ -41,9 +42,22 @@ except ImportError:  # pragma: no cover - outside ComfyUI
 
 ROOT = Path(__file__).resolve().parent
 MODEL_NAME = "Kimodo-SOMA-RP-v1.2"
-KIMODO_PYTHON = os.environ.get("KIMODO_PYTHON", str(Path.home() / "kimodo-venv" / "bin" / "python"))
+
+
+def _kimodo_python() -> str:
+    if os.environ.get("KIMODO_PYTHON"):
+        return os.environ["KIMODO_PYTHON"]
+    venv = Path.home() / "kimodo-venv" / "bin" / "python"
+    return str(venv) if venv.exists() else sys.executable
+
+
+KIMODO_PYTHON = _kimodo_python()
 _MODELS_DIR = Path(folder_paths.models_dir) if folder_paths else ROOT.parents[3] / "models"
 TEXT_ENCODERS_DIR = os.environ.get("KIMODO_TEXT_ENCODERS_DIR", str(_MODELS_DIR / "kimodo" / "text_encoders"))
+CHECKPOINT_REPO = "nvidia/" + MODEL_NAME
+NOUS_REPO = "NousResearch/Meta-Llama-3-8B-Instruct"
+MNTP_REPO = "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp"
+SUPERVISED_REPO = "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised"
 PATH_SHAPES = ["none", "static", "straight", "left", "right", "s_curve", "zigzag"]
 
 # SOMA-30 joint order (kimodo somaskel30) -> SMPL-22 order of the FBX template.
@@ -60,6 +74,52 @@ class KimodoMotionData:
     root_positions: np.ndarray  # [T, 3]
     global_rot_mats: np.ndarray  # [T, 30, 3, 3]
     foot_contacts: np.ndarray
+
+
+def _repo_complete(path: Path) -> bool:
+    index = path / "model.safetensors.index.json"
+    if index.exists():
+        shards = set(json.loads(index.read_text())["weight_map"].values())
+        return all((path / s).exists() for s in shards)
+    return (path / "adapter_config.json").exists() and (path / "adapter_model.safetensors").exists()
+
+
+_models_lock = threading.Lock()
+
+
+def ensure_models() -> None:
+    """Download Kimodo's models on first use; a no-op (no network) once present."""
+    with _models_lock:
+        from huggingface_hub import snapshot_download
+
+        enc = Path(TEXT_ENCODERS_DIR)
+        for repo in (NOUS_REPO, MNTP_REPO, SUPERVISED_REPO):
+            dest = enc / repo
+            if _repo_complete(dest):
+                continue
+            print(f"[Kimodo] downloading {repo} -> {dest} (first use)", flush=True)
+            # original/ holds a second, .pth copy of the Llama weights.
+            snapshot_download(repo, local_dir=str(dest), ignore_patterns=["original/*"])
+            if not _repo_complete(dest):
+                raise RuntimeError(f"Kimodo text encoder download incomplete: {dest}")
+
+        # The mntp adapter names the gated meta-llama repo as its base; point it at
+        # the local ungated mirror.
+        cfg = enc / MNTP_REPO / "adapter_config.json"
+        data = json.loads(cfg.read_text())
+        nous = str(enc / NOUS_REPO)
+        if data.get("base_model_name_or_path") != nous:
+            orig = cfg.with_name("adapter_config.orig.json")
+            if not orig.exists():
+                orig.write_text(cfg.read_text())
+            data["base_model_name_or_path"] = nous
+            cfg.write_text(json.dumps(data, indent=2))
+
+        try:
+            snapshot_download(CHECKPOINT_REPO, local_files_only=True)
+        except Exception:
+            print(f"[Kimodo] downloading {CHECKPOINT_REPO} (first use)", flush=True)
+            snapshot_download(CHECKPOINT_REPO)
 
 
 class _Worker:
@@ -169,6 +229,7 @@ class KimodoGenerate:
     def generate(self, text, duration, path_shape, path_length, seed, text_guidance):
         out_dir = Path(tempfile.mkdtemp(prefix="kimodo_"))
         out_path = out_dir / "motion.npz"
+        ensure_models()
         t0 = time.time()
         resp = _WORKER.request({
             "model": MODEL_NAME,
