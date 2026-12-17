@@ -36,7 +36,9 @@ class AlignSubjectPoseNode:
 
     subject_imgs and pose_imgs are IMAGE batches (1 or more frames each), paired
     by index: output i = subject i aligned to pose i, the shorter batch
-    repeating. Every output gets the same size, so the result is one batch.
+    repeating. Alignment and crop are a consensus over the batch (median
+    transform per subject image, one shared crop box), blank pose frames
+    ignored, so every frame lines up the same way. One batch out.
 
     The subject is scaled from its face-to-feet span, so large accessories do
     not shrink the person. The aligned subject keeps its edge/background
@@ -189,82 +191,62 @@ class AlignSubjectPoseNode:
         return np.median(border, axis=0).astype(np.float32)
 
     @classmethod
-    def _align_one(
-        cls, subject: np.ndarray, pose: np.ndarray
-    ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-        subject_mask = cls._foreground_mask(subject)
-        pose_mask = cls._pose_mask(pose)
-        subject_face_x, subject_face_y = cls._subject_face_anchor(subject)
-        pose_face_x, pose_face_y = cls._pose_face_anchor(pose)
-        subject_bottom = cls._bottom_y(subject_mask)
-        pose_bottom = cls._bottom_y(pose_mask)
+    def _subject_anchors(cls, subject: np.ndarray):
+        """(face_x, face_y, bottom_y, mask) of the subject."""
+        mask = cls._foreground_mask(subject)
+        face_x, face_y = cls._subject_face_anchor(subject)
+        return face_x, face_y, cls._bottom_y(mask), mask
 
-        subject_span = subject_bottom - subject_face_y
-        pose_span = pose_bottom - pose_face_y
+    @classmethod
+    def _pose_anchors(cls, pose: np.ndarray):
+        """(face_x, face_y, bottom_y) of the skeleton."""
+        face_x, face_y = cls._pose_face_anchor(pose)
+        return face_x, face_y, cls._bottom_y(cls._pose_mask(pose))
+
+    @staticmethod
+    def _transform(subject_anchors, pose_anchors) -> tuple[float, float, float]:
+        """(scale, offset_x, offset_y) mapping subject face/feet onto pose face/feet."""
+        s_face_x, s_face_y, s_bottom, _ = subject_anchors
+        p_face_x, p_face_y, p_bottom = pose_anchors
+        subject_span = s_bottom - s_face_y
+        pose_span = p_bottom - p_face_y
         if subject_span <= 1 or pose_span <= 1:
             raise ValueError("Could not calculate a valid face-to-feet span")
         scale = pose_span / subject_span
-        offset_x = pose_face_x - scale * subject_face_x
-        offset_y = pose_face_y - scale * subject_face_y
+        return scale, p_face_x - scale * s_face_x, p_face_y - scale * s_face_y
 
-        height, width = pose.shape[:2]
-        matrix = np.array(
-            [[scale, 0.0, offset_x], [0.0, scale, offset_y]], dtype=np.float32
-        )
-        edge_color = cls._edge_color(subject)
+    @staticmethod
+    def _warp(subject, subject_mask, transform, width, height):
+        """Subject placed on a width x height canvas of its edge color, plus its mask."""
+        scale, offset_x, offset_y = transform
+        matrix = np.array([[scale, 0.0, offset_x], [0.0, scale, offset_y]], dtype=np.float32)
+        edge_color = AlignSubjectPoseNode._edge_color(subject)
         warped = cv2.warpAffine(
-            subject,
-            matrix,
-            (width, height),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=tuple(float(x) for x in edge_color),
+            subject, matrix, (width, height), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=tuple(float(x) for x in edge_color),
         )
         warped_mask = cv2.warpAffine(
-            subject_mask.astype(np.float32),
-            matrix,
-            (width, height),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
+            subject_mask.astype(np.float32), matrix, (width, height), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
         )
-        background = np.broadcast_to(edge_color, warped.shape).copy()
         alpha = np.clip(warped_mask[..., None], 0.0, 1.0)
-        aligned = background * (1.0 - alpha) + warped * alpha
-        return (
-            aligned.clip(0.0, 1.0).astype(np.float32),
-            float(scale),
-            warped_mask > 0.05,
-            edge_color,
-        )
+        aligned = np.broadcast_to(edge_color, warped.shape) * (1.0 - alpha) + warped * alpha
+        return aligned.clip(0.0, 1.0).astype(np.float32), warped_mask > 0.05, edge_color
 
-    @classmethod
-    def _apply_pad_factor(
-        cls,
-        aligned: np.ndarray,
-        pose: np.ndarray,
-        subject_mask: np.ndarray,
-        pad_factor: float,
-        subject_fill: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Crop to the subject+pose content plus a uniform margin.
+    @staticmethod
+    def _padded_box(boxes: list[tuple[int, int, int, int]], pad_factor: float):
+        """One crop box for the whole batch, plus a uniform margin.
 
-        margin = pad_factor * 0.5 * sqrt(content_width * content_height): the
-        same pixel count on every side, proportional to the content's size.
-        The crop may extend past the canvas; that area is filled with each
-        image's background color instead of being clipped away.
+        Consensus over frames: each edge is the 10th/90th percentile of the
+        per-frame content edges (outermost 10% of frames may poke out; with
+        few frames this is close to their union). margin = pad_factor * 0.5 *
+        sqrt(box area): the same pixel count on every side, scaled to the size.
         """
-        pose_mask = cls._pose_mask(pose)
-        x0, y0, x1, y1 = cls._bbox(subject_mask | pose_mask)
-        content_width = x1 - x0 + 1
-        content_height = y1 - y0 + 1
-        margin = int(round(float(pad_factor) * 0.5 * np.sqrt(content_width * content_height)))
-        x0, y0, x1, y1 = x0 - margin, y0 - margin, x1 + margin, y1 + margin
-        pose_fill = cls._edge_color(pose)
-        return (
-            cls._crop_with_fill(aligned, x0, y0, x1, y1, subject_fill),
-            cls._crop_with_fill(pose, x0, y0, x1, y1, pose_fill),
-        )
+        b = np.array(boxes, dtype=np.float64)
+        x0, y0 = np.percentile(b[:, 0], 10), np.percentile(b[:, 1], 10)
+        x1, y1 = np.percentile(b[:, 2], 90), np.percentile(b[:, 3], 90)
+        margin = float(pad_factor) * 0.5 * np.sqrt((x1 - x0 + 1) * (y1 - y0 + 1))
+        return tuple(int(round(v)) for v in (x0 - margin, y0 - margin, x1 + margin, y1 + margin))
 
     @staticmethod
     def _crop_with_fill(
@@ -367,16 +349,49 @@ class AlignSubjectPoseNode:
         # 1. align each subject onto its pose, 2. crop to content + margin,
         # 3. pick the output size (width/height, or the nearest Flux/Wan size),
         # 4. resize into it. Nothing is cropped after the margin is added.
+        # Consensus over the batch, ignoring blank pose frames (e.g. Shift Pose
+        # Frames padding): each subject image gets ONE transform (median over the
+        # frames it is paired with), and every frame uses ONE crop box, so the
+        # output doesn't jitter frame to frame. Blank frames reuse both.
+        pose_anchors = [
+            self._pose_anchors(pose) if self._pose_mask(pose).any() else None for pose in poses
+        ]
+        if all(a is None for a in pose_anchors):
+            raise ValueError("Align Subject & Pose: every pose frame is blank (no skeleton found)")
+        subject_anchors = [self._subject_anchors(subject) for subject in subjects]
+        pairs = [(i % len(subjects), i % len(poses)) for i in range(batch_size)]
+
+        transforms = {}
+        for s_index in sorted({s for s, _ in pairs}):
+            candidates = [
+                self._transform(subject_anchors[s_index], pose_anchors[p])
+                for s, p in pairs if s == s_index and pose_anchors[p] is not None
+            ] or [  # this subject only meets blank frames: use every skeleton frame
+                self._transform(subject_anchors[s_index], a) for a in pose_anchors if a is not None
+            ]
+            transforms[s_index] = tuple(np.median(np.array(candidates), axis=0))
+
+        canvas_h, canvas_w = poses[0].shape[:2]
+        warped = {
+            s: self._warp(subjects[s], subject_anchors[s][3], transforms[s], canvas_w, canvas_h)
+            for s in transforms
+        }
+        boxes = [
+            self._bbox(warped[s][1] | self._pose_mask(poses[p]))
+            for s, p in pairs if pose_anchors[p] is not None
+        ]
+        x0, y0, x1, y1 = self._padded_box(boxes, float(pad_factor))
+
         padded = []
         scales = []
-        for index in range(batch_size):
-            subject = subjects[index % len(subjects)]
-            pose = poses[index % len(poses)]
-            aligned, scale, aligned_mask, fill = self._align_one(subject, pose)
-            padded.append(
-                self._apply_pad_factor(aligned, pose, aligned_mask, float(pad_factor), fill)
-            )
-            scales.append(scale)
+        for s_index, p_index in pairs:
+            aligned, _, fill = warped[s_index]
+            pose = poses[p_index]
+            padded.append((
+                self._crop_with_fill(aligned, x0, y0, x1, y1, fill),
+                self._crop_with_fill(pose, x0, y0, x1, y1, self._edge_color(pose)),
+            ))
+            scales.append(transforms[s_index][0])
 
         # Output size from width/height; the padded content is then fit into it
         # (edge-colored letterbox, never cropped).
