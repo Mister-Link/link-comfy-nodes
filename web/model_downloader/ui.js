@@ -2,7 +2,19 @@ import { QueuePoller } from "./queue.js";
 import { setWorkflowChangeCallback } from "./workflow.js";
 
 let maxDownloadSpeed = "";
+// "Download All" skips models used only by bypassed/muted nodes unless this is on.
+let includeBypassed = localStorage.getItem("workflow_checker.includeBypassed") === "1";
 let poller = new QueuePoller();
+
+// One entry per filename. A filename can have several (e.g. a cancelled
+// attempt and a newer one), so keep the most relevant.
+const STATUS_RANK = { downloading: 5, pending: 4, completed: 3, failed: 2, cancelled: 1 };
+
+function formatEta(seconds) {
+  const eta = Number(seconds);
+  if (!Number.isFinite(eta) || eta < 1) return "";
+  return ` · ${eta < 60 ? `${Math.ceil(eta)}s` : `${Math.ceil(eta / 60)}m`}`;
+}
 
 async function showAddModelDialog(defaultName = "", parentPanel) {
   const modal = document.createElement("div");
@@ -220,48 +232,147 @@ export class WorkflowUI {
     const { downloads } = this.queueState;
     if (!downloads) return;
 
+    const byFile = new Map();
     for (const [downloadId, dlInfo] of Object.entries(downloads)) {
-      let btn = document.querySelector(`button[data-download-id="${downloadId}"]`);
-      
-      // If not found by download ID, try finding by model name
-      if (!btn && dlInfo.filename) {
-        btn = document.querySelector(`button[data-model="${dlInfo.filename}"]`);
+      const key = dlInfo.filename || downloadId;
+      const best = byFile.get(key);
+      if (!best || (STATUS_RANK[dlInfo.status] || 0) >= (STATUS_RANK[best.info.status] || 0)) {
+        byFile.set(key, { downloadId, info: dlInfo });
       }
-      
-      if (!btn) continue;
+    }
 
+    for (const { downloadId, info: dlInfo } of byFile.values()) {
+      const btn = document.querySelector(`button[data-model="${CSS.escape(dlInfo.filename || "")}"]`);
+      if (!btn) continue;
       btn.setAttribute("data-download-id", downloadId);
-      const btnText = btn.querySelector("span:last-child");
-      const progressFill = btn.querySelector("div");
-      
-      if (dlInfo.status === "downloading") {
-        const progress = parseFloat(dlInfo.progress) || 0;
-        const eta = Number(dlInfo.eta_seconds);
-        const etaText = Number.isFinite(eta) && eta >= 1
-          ? ` · ${eta < 60 ? `${Math.ceil(eta)}s` : `${Math.ceil(eta / 60)}m`}`
-          : "";
-        btnText.textContent = dlInfo.phase ? dlInfo.phase : `${progress.toFixed(1)}%${etaText}`;
-        if (progressFill) progressFill.style.width = `${progress}%`;
+      this.paintButton(btn, dlInfo);
+    }
+  }
+
+  // Render one action button from its download state. Downloading and pending
+  // rows stay clickable: hover shows "Cancel", click cancels that one model.
+  paintButton(btn, dlInfo) {
+    const btnText = btn.querySelector("span:last-child");
+    const progressFill = btn.querySelector("div");
+    const status = dlInfo.status;
+    const hovering = btn.dataset.hover === "1";
+    btn.dataset.state = status;
+
+    const setClickable = (clickable) => {
+      btn.disabled = !clickable;
+      btn.style.cursor = clickable ? "pointer" : "not-allowed";
+    };
+
+    if (status === "downloading") {
+      const progress = parseFloat(dlInfo.progress) || 0;
+      if (progressFill) progressFill.style.width = `${progress}%`;
+      btnText.textContent = hovering
+        ? "Cancel ✕"
+        : (dlInfo.phase || `${progress.toFixed(1)}%${formatEta(dlInfo.eta_seconds)}`);
+      btn.style.background = hovering ? "#733" : "#555";
+      btn.title = "Click to cancel this download";
+      setClickable(true);
+    } else if (status === "pending") {
+      if (progressFill) progressFill.style.width = "0%";
+      const label = dlInfo.source === "hot-model-prefetch" ? "Waiting for R2" : "Pending";
+      btnText.textContent = hovering ? "Skip ✕" : label;
+      btn.style.background = hovering ? "#733" : "#666";
+      btn.title = "Click to skip this model";
+      setClickable(true);
+    } else if (status === "completed") {
+      btnText.textContent = "Found";
+      btn.style.opacity = ".3";
+      btn.style.background = "#555";
+      if (progressFill) progressFill.style.width = "0%";
+      btn.title = "";
+      setClickable(false);
+    } else if (status === "failed") {
+      btnText.textContent = "Failed";
+      btn.style.background = "#f55";
+      btn.title = "";
+      setClickable(false);
+    } else if (status === "cancelled") {
+      // Back to a normal Download button; it can be started again.
+      if (progressFill) progressFill.style.width = "0%";
+      btnText.textContent = "Download";
+      btn.style.background = "#555";
+      btn.style.opacity = "1";
+      btn.title = "Cancelled. Click to download";
+      setClickable(true);
+    }
+  }
+
+  async cancelDownload(btn, model) {
+    const downloadId = btn.getAttribute("data-download-id");
+    if (!downloadId) return;
+    if (!confirm(`Cancel downloading ${model.name}?`)) return;
+    const btnText = btn.querySelector("span:last-child");
+    btnText.textContent = "Cancelling…";
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/workflow_checker/cancel_download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ download_id: downloadId }),
+      });
+      const result = await resp.json();
+      if (!result.ok) alert(result.error || "Cancel failed");
+    } catch (err) {
+      alert(`Cancel failed: ${err.message}`);
+    }
+    btn.disabled = false;
+    poller.poll();
+  }
+
+  async startDownload(btn, model) {
+    if (!model.url && !model.shards) {
+      alert("No URL defined for this model.");
+      return;
+    }
+    const btnText = btn.querySelector("span:last-child");
+    btn.disabled = true;
+    btn.style.cursor = "not-allowed";
+    btn.dataset.state = "pending";
+    btnText.textContent = "Pending";
+    btn.style.background = "#666";
+
+    const fail = (label) => {
+      btnText.textContent = label;
+      btn.style.background = "#f55";
+      setTimeout(() => {
+        btn.disabled = false;
+        btn.style.cursor = "pointer";
         btn.style.background = "#555";
-        btn.disabled = true;
-        btn.style.cursor = "not-allowed";
-      } else if (dlInfo.status === "completed") {
-        btnText.textContent = "Found";
-        btn.style.opacity = ".3";
-        if (progressFill) progressFill.remove();
-        btn.disabled = true;
-        btn.style.cursor = "not-allowed";
-      } else if (dlInfo.status === "failed") {
-        btnText.textContent = "Failed";
-        btn.style.background = "#f55";
-        btn.disabled = true;
-        btn.style.cursor = "not-allowed";
-      } else if (dlInfo.status === "pending") {
-        btnText.textContent = dlInfo.source === "hot-model-prefetch" ? "Waiting for R2" : "Pending";
-        btn.style.background = "#666";
-        btn.disabled = true;
-        btn.style.cursor = "not-allowed";
+        btn.dataset.state = "";
+        btnText.textContent = "Download";
+      }, 3000);
+    };
+
+    try {
+      const resp = await fetch("/workflow_checker/download_model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: model.url || null,
+          shards: model.shards || null,
+          path: model.type,
+          filename: model.name,
+          size: model.size,
+          max_speed_mbps: maxDownloadSpeed || null,
+        }),
+      });
+      const result = await resp.json();
+      if (result.ok) {
+        btn.setAttribute("data-download-id", result.download_id);
+        btn.disabled = false;
+        btn.style.cursor = "pointer";
+        poller.start();
+      } else {
+        fail("Failed");
       }
+    } catch (err) {
+      console.error(err);
+      fail("Error");
     }
   }
 
@@ -335,8 +446,27 @@ export class WorkflowUI {
       maxDownloadSpeed = e.target.value;
     });
 
+    const bypassToggle = document.createElement("label");
+    Object.assign(bypassToggle.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "6px",
+      fontSize: "12px",
+      color: "#aaa",
+      cursor: "pointer",
+      paddingBottom: "8px",
+      whiteSpace: "nowrap",
+    });
+    bypassToggle.title = "Also download models used only by bypassed or muted nodes";
+    bypassToggle.innerHTML = `<input id="include-bypassed-input" type="checkbox" ${includeBypassed ? "checked" : ""}> Include bypassed`;
+    bypassToggle.querySelector("input").addEventListener("change", (e) => {
+      includeBypassed = e.target.checked;
+      localStorage.setItem("workflow_checker.includeBypassed", includeBypassed ? "1" : "0");
+    });
+
     controlBar.appendChild(refreshBtn);
     controlBar.appendChild(downloadAllBtn);
+    controlBar.appendChild(bypassToggle);
     controlBar.appendChild(speedContainer);
     this.content.appendChild(controlBar);
   }
@@ -348,16 +478,24 @@ export class WorkflowUI {
     }
 
     const { downloads } = this.queueState;
+    let skippedBypassed = 0;
     const toDownload = this.currentModels.filter(m => {
       if (!m.available || (!m.url && !m.shards) || m.exists) return false;
       const isAlreadyQueued = Object.values(downloads || {}).some(
         d => d.filename === m.name && (d.status === "downloading" || d.status === "pending")
       );
-      return !isAlreadyQueued;
+      if (isAlreadyQueued) return false;
+      if (m.bypassed && !includeBypassed) {
+        skippedBypassed++;
+        return false;
+      }
+      return true;
     });
 
     if (!toDownload.length) {
-      alert("No models available to download");
+      alert(skippedBypassed
+        ? `Nothing to download. ${skippedBypassed} model(s) used only by bypassed nodes were skipped; tick "Include bypassed" to get them.`
+        : "No models available to download");
       return;
     }
 
@@ -463,8 +601,15 @@ export class WorkflowUI {
       borderBottom: "1px solid #444",
     });
 
+    const nameHtml = document.createElement("span");
+    nameHtml.textContent = model.name;
     const cells = [
-      { content: model.name, style: "word-break:break-all;" },
+      {
+        html: nameHtml.outerHTML + (model.bypassed
+          ? ` <span title="Only used by bypassed or muted nodes. Download All skips it unless Include bypassed is ticked." style="color:#c96;font-size:11px;border:1px solid #c96;border-radius:3px;padding:0 4px;margin-left:4px;white-space:nowrap;">bypassed</span>`
+          : ""),
+        style: "word-break:break-all;",
+      },
       { 
         html: model.available 
           ? `<span style="color:#7cf;">${model.type}</span>` 
@@ -478,6 +623,7 @@ export class WorkflowUI {
       cell.style.padding = "6px";
       if (style) cell.style.cssText += style;
       if (!model.available) cell.style.opacity = "0.4";
+      else if (model.bypassed) cell.style.opacity = "0.6";
       if (html) cell.innerHTML = html;
       else cell.textContent = content;
       row.appendChild(cell);
@@ -540,57 +686,23 @@ export class WorkflowUI {
 
     if (model.available) {
       btnText.textContent = "Download";
-      btn.onclick = async () => {
-        if (!model.url && !model.shards) {
-          alert("No URL defined for this model.");
-          return;
-        }
-
-        btn.disabled = true;
-        btn.style.cursor = "not-allowed";
-        btnText.textContent = "Pending";
-        btn.style.background = "#666";
-
-        try {
-          const resp = await fetch("/workflow_checker/download_model", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              url: model.url || null,
-              shards: model.shards || null,
-              path: model.type,
-              filename: model.name,
-            size: model.size,
-              max_speed_mbps: maxDownloadSpeed || null
-            }),
-          });
-
-          const result = await resp.json();
-          if (result.ok) {
-            btn.setAttribute("data-download-id", result.download_id);
-            poller.start();
-          } else {
-            btnText.textContent = "Failed";
-            btn.style.background = "#f55";
-            setTimeout(() => {
-              btn.disabled = false;
-              btn.style.cursor = "pointer";
-              btn.style.background = "#555";
-              btnText.textContent = "Download";
-            }, 3000);
-          }
-        } catch (err) {
-          console.error(err);
-          btnText.textContent = "Error";
-          btn.style.background = "#f55";
-          setTimeout(() => {
-            btn.disabled = false;
-            btn.style.cursor = "pointer";
-            btn.style.background = "#555";
-            btnText.textContent = "Download";
-          }, 3000);
+      btn.onclick = () => {
+        const state = btn.dataset.state;
+        if (state === "downloading" || state === "pending") {
+          this.cancelDownload(btn, model);
+        } else {
+          this.startDownload(btn, model);
         }
       };
+      // Hover swaps the progress text for "Cancel ✕"; repaint right away
+      // instead of waiting for the next 1 s poll.
+      const repaint = () => {
+        const id = btn.getAttribute("data-download-id");
+        const info = id && this.queueState?.downloads?.[id];
+        if (info) this.paintButton(btn, info);
+      };
+      btn.onmouseenter = () => { btn.dataset.hover = "1"; repaint(); };
+      btn.onmouseleave = () => { btn.dataset.hover = ""; repaint(); };
     } else {
       btnText.textContent = "Add";
       btn.onclick = () => showAddModelDialog(model.name, this.panel);

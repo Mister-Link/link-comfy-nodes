@@ -5,6 +5,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 
@@ -17,6 +18,9 @@ NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 
 active_downloads = {}
+# Popen handles of running node downloads, keyed by download_id (kept out of
+# active_downloads so that dict stays JSON-friendly).
+_download_procs = {}
 download_queue = []
 current_download = None
 event_loop = None
@@ -114,31 +118,61 @@ class WorkflowAnalyzer:
 
     _MODEL_EXTENSIONS = (".safetensors", ".gguf")
 
-    @staticmethod
-    def extract_safetensors(workflow):
-        """Recursively find all model file references in workflow."""
-        found = set()
+    # LiteGraph node modes: 0 always, 2 never (muted), 4 bypass.
+    _INACTIVE_MODES = (2, 4)
 
-        def traverse(obj):
+    @staticmethod
+    def extract_models(workflow):
+        """Map each referenced model filename to whether any *active* node uses it.
+
+        A node is inactive when it, or a subgraph node containing it, is bypassed
+        or muted. The API-format prompt (_api_output) only contains nodes that
+        will run, so everything in it counts as active.
+        """
+        found = {}
+
+        def strings(obj, skip_subgraph=False):
             if isinstance(obj, dict):
-                for v in obj.values():
-                    traverse(v)
+                for k, v in obj.items():
+                    if skip_subgraph and k == "subgraph":
+                        continue
+                    yield from strings(v)
             elif isinstance(obj, list):
                 for v in obj:
-                    traverse(v)
+                    yield from strings(v)
             elif isinstance(obj, str) and obj.strip().lower().endswith(
                 WorkflowAnalyzer._MODEL_EXTENSIONS
             ):
-                found.add(os.path.basename(obj.strip()))
+                yield os.path.basename(obj.strip())
 
-        for node in workflow.get("nodes", []):
-            traverse(node)
+        def walk(nodes, parent_active):
+            for node in nodes or []:
+                if not isinstance(node, dict):
+                    continue
+                active = parent_active and node.get("mode", 0) not in WorkflowAnalyzer._INACTIVE_MODES
+                for name in strings(node, skip_subgraph=True):
+                    found[name] = found.get(name, False) or active
+                sub = node.get("subgraph")
+                if isinstance(sub, dict):
+                    walk(sub.get("nodes"), active)
 
+        walk(workflow.get("nodes"), True)
+        for name in strings(workflow.get("_api_output") or {}):
+            found[name] = True
         return found
 
     @staticmethod
-    def match_models(model_names):
-        """Match found model names to models.json entries."""
+    def extract_safetensors(workflow):
+        """Model filenames referenced anywhere in the workflow (kept for callers)."""
+        return set(WorkflowAnalyzer.extract_models(workflow))
+
+    @staticmethod
+    def match_models(model_names, active=None):
+        """Match found model names to models.json entries.
+
+        active: optional {name: bool}; names mapped to False are only used by
+        bypassed/muted nodes and come back with bypassed=True.
+        """
         models_data, error = ModelManager.load_models()
         if error:
             return [], error
@@ -169,6 +203,7 @@ class WorkflowAnalyzer:
                         "url": matched.get("url", ""),
                         "available": True,
                         "exists": os.path.exists(full_path),
+                        "bypassed": bool(active is not None and not active.get(model_name, True)),
                     }
                 )
             else:
@@ -179,6 +214,7 @@ class WorkflowAnalyzer:
                         "size": None,
                         "available": False,
                         "exists": False,
+                        "bypassed": bool(active is not None and not active.get(model_name, True)),
                     }
                 )
 
@@ -288,6 +324,7 @@ class Downloader:
         process = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
         )
+        _download_procs[download_id] = process
 
         for line in iter(process.stdout.readline, ""):
             if download_id not in active_downloads:
@@ -298,7 +335,12 @@ class Downloader:
                 active_downloads[download_id]["progress"] = f"{percent:.0f}"
 
         returncode = process.wait()
+        _download_procs.pop(download_id, None)
         final_path = os.path.join(target_dir, filename)
+        if Downloader._cancel_requested(download_id):
+            Downloader._remove_partials([final_path, final_path + ".aria2"])
+            Downloader._mark_cancelled(download_id)
+            return
         success = (
             returncode == 0
             and os.path.exists(final_path)
@@ -319,14 +361,22 @@ class Downloader:
             stderr=subprocess.PIPE,
             text=True,
         )
+        _download_procs[download_id] = process
 
         previous_size = 0
         previous_time = time.monotonic()
         # AWS CLI uses a randomized suffix while multipart-copying to the requested
         # .part path.  Account for both names to expose real byte progress.
         while process.poll() is None:
-            if download_id not in active_downloads:
+            if download_id not in active_downloads or Downloader._cancel_requested(download_id):
                 process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                _download_procs.pop(download_id, None)
+                Downloader._remove_partials(glob.glob(dest_tmp + "*"))
+                Downloader._mark_cancelled(download_id)
                 return
             partials = glob.glob(dest_tmp + "*")
             downloaded = max((os.path.getsize(path) for path in partials), default=0)
@@ -348,6 +398,7 @@ class Downloader:
             time.sleep(1)
 
         _, stderr = process.communicate()
+        _download_procs.pop(download_id, None)
         success = (
             process.returncode == 0
             and os.path.exists(dest_tmp)
@@ -386,6 +437,24 @@ class Downloader:
         if multiplier is None:
             return 0.0
         return float(value) * multiplier
+
+    @staticmethod
+    def _cancel_requested(download_id):
+        return bool(active_downloads.get(download_id, {}).get("cancel_requested"))
+
+    @staticmethod
+    def _mark_cancelled(download_id):
+        if download_id in active_downloads:
+            active_downloads[download_id]["status"] = "cancelled"
+            active_downloads[download_id]["progress"] = "0"
+
+    @staticmethod
+    def _remove_partials(paths):
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     @staticmethod
     def _finalize(download_id, filename, target_dir, success):
@@ -488,8 +557,8 @@ async def analyze_models(request):
         body = await request.json()
         workflow = body.get("workflow", {}) or {}
 
-        found = WorkflowAnalyzer.extract_safetensors(workflow)
-        results, error = WorkflowAnalyzer.match_models(found)
+        found = WorkflowAnalyzer.extract_models(workflow)
+        results, error = WorkflowAnalyzer.match_models(found, active=found)
 
         if error:
             return web.json_response({"ok": False, "reason": error}, status=400)
@@ -550,11 +619,79 @@ def _r2_object_exists(object_key):
     return any(basename == line.split()[-1] for line in result.stdout.splitlines() if line.strip())
 
 
+def _prefetch_paths():
+    home = os.path.expanduser("~")
+    return (
+        os.path.join(home, ".cache", "hot-models-manifest.json"),
+        os.path.join(home, ".cache", "r2-model-stage"),
+        # Filenames the user cancelled; fetch-r2-models (vast-config) skips them
+        # and won't fall back to another source. Per rental, never synced.
+        os.environ.get("R2_PREFETCH_SKIP_FILE") or os.path.join(home, ".cache", "r2-prefetch-skip"),
+    )
+
+
+def _prefetch_skipped():
+    try:
+        with open(_prefetch_paths()[2], "r", encoding="utf-8") as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except OSError:
+        return set()
+
+
+def _kill_file_holders(prefixes):
+    """SIGTERM this user's processes that have a file open under any prefix.
+
+    The prefetch downloader is a separate process tree (fetch-r2-models ->
+    r2/aws, aria2c or wget); the open .part file is the reliable way to find
+    the process working on one particular model.
+    """
+    me = os.getpid()
+    killed = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if any(target.startswith(prefix) for prefix in prefixes):
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                    killed += 1
+                except OSError:
+                    pass
+                break
+    return killed
+
+
+def _cancel_prefetch(filename):
+    manifest_path, stage_root, skip_file = _prefetch_paths()
+    os.makedirs(os.path.dirname(skip_file), exist_ok=True)
+    if filename not in _prefetch_skipped():
+        with open(skip_file, "a", encoding="utf-8") as fh:
+            fh.write(filename + "\n")
+    prefixes = [
+        os.path.join(stage_root, model_dir, filename + ".part")
+        for model_dir in (os.listdir(stage_root) if os.path.isdir(stage_root) else [])
+    ]
+    killed = _kill_file_holders(prefixes)
+    time.sleep(1)
+    for prefix in prefixes:
+        Downloader._remove_partials(glob.glob(prefix + "*"))
+    return killed
+
+
 def _prefetch_status():
     """Report tiering's staged downloads in the same shape as node downloads."""
     home = os.path.expanduser("~")
-    manifest_path = os.path.join(home, ".cache", "hot-models-manifest.json")
-    stage_root = os.path.join(home, ".cache", "r2-model-stage")
+    manifest_path, stage_root, _ = _prefetch_paths()
+    skipped = _prefetch_skipped()
     try:
         with open(manifest_path, "r", encoding="utf-8") as fh:
             manifest = json.load(fh)
@@ -576,6 +713,13 @@ def _prefetch_status():
                 "status": "completed", "progress": "100", "filename": filename,
                 "bytes_downloaded": os.path.getsize(final_path), "bytes_total": expected,
                 "source": "hot-model-prefetch",
+            }
+            continue
+
+        if filename in skipped:
+            downloads[download_id] = {
+                "status": "cancelled", "progress": "0", "filename": filename,
+                "bytes_downloaded": 0, "bytes_total": expected, "source": "hot-model-prefetch",
             }
             continue
 
@@ -673,6 +817,41 @@ async def download_model(request):
 
         return web.json_response({"ok": True, "download_id": download_id})
 
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.post("/workflow_checker/cancel_download")
+async def cancel_download(request):
+    """Cancel one download: drop it from the queue, or stop it and delete the partial."""
+    try:
+        body = await request.json()
+        download_id = body.get("download_id") or ""
+        loop = asyncio.get_event_loop()
+
+        if download_id.startswith("prefetch:"):
+            filename = download_id.split(":", 1)[1]
+            await loop.run_in_executor(None, functools.partial(_cancel_prefetch, filename))
+            return web.json_response({"ok": True, "status": "cancelled"})
+
+        info = active_downloads.get(download_id)
+        if info is None:
+            return web.json_response({"ok": False, "error": "Download not found"}, status=404)
+
+        queued = next((d for d in download_queue if d["download_id"] == download_id), None)
+        if queued is not None:
+            download_queue.remove(queued)
+            Downloader._mark_cancelled(download_id)
+            return web.json_response({"ok": True, "status": "cancelled"})
+
+        if info.get("status") == "downloading":
+            info["cancel_requested"] = True
+            proc = _download_procs.get(download_id)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+            return web.json_response({"ok": True, "status": "cancelling"})
+
+        return web.json_response({"ok": True, "status": info.get("status")})
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=500)
 
