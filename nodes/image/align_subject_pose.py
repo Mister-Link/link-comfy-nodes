@@ -83,8 +83,15 @@ class AlignSubjectPoseNode:
         component = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         return labels == component
 
-    @staticmethod
-    def _pose_mask(image: np.ndarray) -> np.ndarray:
+    @classmethod
+    def _is_skeleton(cls, pose: np.ndarray) -> bool:
+        """Skeleton renders have a near-black background; anything else is a character frame."""
+        return float(cls._edge_color(pose)[:3] @ np.array([0.299, 0.587, 0.114])) <= 20 / 255
+
+    @classmethod
+    def _pose_mask(cls, image: np.ndarray) -> np.ndarray:
+        if not cls._is_skeleton(image):
+            return cls._foreground_mask(image)
         gray = cv2.cvtColor((image * 255.0).clip(0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
         return gray > 20
 
@@ -167,7 +174,9 @@ class AlignSubjectPoseNode:
 
     @classmethod
     def _pose_anchors(cls, pose: np.ndarray):
-        """Face coordinates and visible box of the skeleton."""
+        """Face coordinates and visible box of the skeleton or character."""
+        if not cls._is_skeleton(pose):
+            return cls._subject_anchors(pose)[:3]
         face_x, face_y = cls._pose_face_anchor(pose)
         return face_x, face_y, cls._bbox(cls._pose_mask(pose))
 
@@ -254,7 +263,7 @@ class AlignSubjectPoseNode:
             self._pose_anchors(pose) if self._pose_mask(pose).any() else None for pose in poses
         ]
         if all(a is None for a in pose_anchors):
-            raise ValueError("Align Subject & Pose: every pose frame is blank (no skeleton found)")
+            raise ValueError("Align Subject & Pose: every pose frame is blank (no skeleton or character found)")
         subject_anchors = [self._subject_anchors(subject) for subject in subjects]
         pairs = [(i % len(subjects), i % len(poses)) for i in range(batch_size)]
 
