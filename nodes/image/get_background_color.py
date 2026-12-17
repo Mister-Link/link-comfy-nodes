@@ -23,15 +23,15 @@ def _primary_color(colors: np.ndarray) -> np.ndarray:
 
 
 class GetBackgroundColorNode:
-    """Output the primary background color of one or more images as hex and a 24-bit int."""
+    """Output the primary background color of one or more images: hex, 24-bit int, and r/g/b."""
 
     CATEGORY = "image/color"
-    RETURN_TYPES = ("STRING", "INT")
-    RETURN_NAMES = ("hex", "rgb_int")
+    RETURN_TYPES = ("STRING", "INT", "INT", "INT", "INT")
+    RETURN_NAMES = ("hex", "rgb_int", "r", "g", "b")
     FUNCTION = "get_color"
     DESCRIPTION = (
         "Background color as Match Background detects it (median of the image border). "
-        "For a batch, the color most images share. hex = #RRGGBB, rgb_int = 0xRRGGBB."
+        "For a batch, the color most images share. hex = #RRGGBB, rgb_int = 0xRRGGBB, r/g/b = 0-255 channels."
     )
 
     @classmethod
@@ -41,4 +41,4 @@ class GetBackgroundColorNode:
     def get_color(self, images):
         colors = np.stack([_border_color(img[..., :3].cpu().numpy()) for img in images])
         r, g, b = (int(round(v)) for v in np.clip(_primary_color(colors), 0, 1) * 255)
-        return (f"#{r:02x}{g:02x}{b:02x}", (r << 16) | (g << 8) | b)
+        return (f"#{r:02x}{g:02x}{b:02x}", (r << 16) | (g << 8) | b, r, g, b)
