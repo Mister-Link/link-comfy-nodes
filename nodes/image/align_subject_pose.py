@@ -79,7 +79,16 @@ class AlignSubjectPoseNode:
                     {"default": 1, "min": 1, "max": 512, "step": 1},
                 ),
                 "device": (["cpu", "gpu"], {"default": "gpu"}),
-                "flux_dimensions": ("BOOLEAN", {"default": False}),
+                "format": (
+                    ["none", "flux", "wan"],
+                    {
+                        "default": "none",
+                        "tooltip": "Output size. none: width x height as given. flux: the Flux Kontext "
+                                   "resolution nearest width/height's aspect. wan: Wan-compatible size "
+                                   "(multiples of 16, same pixel count and aspect as width x height), "
+                                   "as WanVideo Image Resize To Closest computes it.",
+                    },
+                ),
                 "pad_factor": (
                     "FLOAT",
                     {
@@ -302,6 +311,16 @@ class AlignSubjectPoseNode:
         return width, height
 
     @staticmethod
+    def _wan_dimensions(width: int, height: int) -> tuple[int, int]:
+        """WanVideoImageResizeToClosest's size rule (VAE stride 8 x patch 2 = 16 px),
+        with the aspect ratio taken from width/height."""
+        max_area = width * height
+        aspect_ratio = height / width
+        lat_h = round(np.sqrt(max_area * aspect_ratio) // 8 // 2 * 2)
+        lat_w = round(np.sqrt(max_area / aspect_ratio) // 8 // 2 * 2)
+        return int(lat_w * 8), int(lat_h * 8)
+
+    @staticmethod
     def _flux_dimensions(width: int, height: int) -> tuple[int, int]:
         aspect_ratio = width / height
         return min(
@@ -355,7 +374,7 @@ class AlignSubjectPoseNode:
         keep_proportion: str,
         divisible_by: int,
         device: str,
-        flux_dimensions: bool,
+        format: str,
         pad_factor: float,
         **extra_images,
     ):
@@ -369,7 +388,7 @@ class AlignSubjectPoseNode:
         batch_size = max(len(subjects), len(poses))
 
         # 1. align each subject onto its pose, 2. crop to content + margin,
-        # 3. pick the output size (nearest Flux size to width/height, if asked),
+        # 3. pick the output size (width/height, or the nearest Flux/Wan size),
         # 4. resize into it. Nothing is cropped after the margin is added.
         padded = []
         scales = []
@@ -382,10 +401,12 @@ class AlignSubjectPoseNode:
             )
             scales.append(scale)
 
-        if flux_dimensions:
-            # Output is the Flux size nearest the requested width/height; the padded
-            # content is then fit into it (edge-colored letterbox, never cropped).
+        # Output size from width/height; the padded content is then fit into it
+        # (edge-colored letterbox, never cropped).
+        if format == "flux":
             width, height = self._flux_dimensions(width, height)
+        elif format == "wan":
+            width, height = self._wan_dimensions(width, height)
 
         aligned_outputs = [
             self._resize_pad_edge_pixel(a, width, height, upscale_method, device) for a, _ in padded
