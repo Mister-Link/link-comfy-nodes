@@ -6,6 +6,7 @@ from .crop_by_bbox import CropByBBoxNode
 from .load_folder import LoadFolderNode
 from .load_folder_anchor import LoadFolderAnchorNode
 from .load_folder_filtered import LoadFolderFilteredNode
+from .get_background_color import GetBackgroundColorNode
 from .match_background import MatchBackgroundNode
 from .pixelate import ImagePixelateNode
 from .resize import ResizeImageAndMaskBySideNode
