@@ -2,8 +2,8 @@
 
 Each subject is found as the pixels that differ from the image's background color
 (estimated from the image border), unless a mask is supplied. The slave's subject
-bounding box is scaled to fit the master's subject bounding box, then placed so the
-two could be superimposed with the same position and padding on every side.
+is scaled to the master subject's height (top and bottom rows match) and shifted
+horizontally so the two bodies line up (center of mass).
 """
 
 from __future__ import annotations
@@ -41,12 +41,8 @@ def _subject_mask(img: torch.Tensor, threshold: float, border: int) -> torch.Ten
     return (rgb - bg).abs().amax(dim=-1) > threshold
 
 
-def _anchor_x(mask: torch.Tensor, how: str) -> float:
-    """x of the subject's center of mass, or of its lowest rows (the feet)."""
-    ys, xs = torch.nonzero(mask, as_tuple=True)
-    if how == "feet":
-        xs = xs[ys >= ys.max() - max(2, mask.shape[0] // 100)]
-    return xs.float().mean().item()
+def _center_of_mass_x(mask: torch.Tensor) -> float:
+    return torch.nonzero(mask, as_tuple=True)[1].float().mean().item()
 
 
 def _bbox(mask: torch.Tensor, min_pixels: int):
@@ -66,8 +62,8 @@ class MatchSubjectPositionNode:
     RETURN_NAMES = ("image", "mask", "info")
     FUNCTION = "match"
     DESCRIPTION = (
-        "Moves and scales the slave's subject so it sits inside the master subject's "
-        "bounding box: same position and padding, as if superimposed."
+        "Scales the slave's subject to the master subject's height and moves it so the two "
+        "superimpose: same top and bottom, bodies lined up horizontally."
     )
 
     @classmethod
@@ -76,23 +72,6 @@ class MatchSubjectPositionNode:
             "required": {
                 "master": ("IMAGE", {"tooltip": "Reference: its subject box is the target."}),
                 "slave": ("IMAGE", {"tooltip": "Image whose subject is moved and scaled."}),
-                "fit": (["match_height", "contain", "match_width"], {
-                    "default": "match_height",
-                    "tooltip": "match_height: same head-to-feet height as the master subject (best "
-                               "for characters; a wide pose like a kicked leg doesn't shrink it). "
-                               "contain: largest size that fits inside the master's box. "
-                               "match_width: same width as the master subject.",
-                }),
-                "vertical_align": (["bottom", "center", "top"], {
-                    "default": "bottom",
-                    "tooltip": "Where the slave sits in the master box when there is spare height.",
-                }),
-                "horizontal_align": (["center_of_mass", "feet", "center", "left", "right"], {
-                    "default": "center_of_mass",
-                    "tooltip": "center_of_mass: line up the two subjects' average x (bodies overlap). "
-                               "feet: line up the x of their lowest points. center / left / right: "
-                               "position within the master's bounding box.",
-                }),
                 "output_size": (["master", "slave"], {
                     "default": "master",
                     "tooltip": "Canvas size of the result. 'slave' keeps the slave's size and maps "
@@ -114,7 +93,7 @@ class MatchSubjectPositionNode:
             },
         }
 
-    def match(self, master, slave, fit, vertical_align, horizontal_align, output_size,
+    def match(self, master, slave, output_size,
               threshold, background, master_mask=None, slave_mask=None):
         border = 4
         min_pixels = 2
@@ -152,26 +131,15 @@ class MatchSubjectPositionNode:
             # Master box in output-canvas coordinates.
             kx, ky = W / mw, H / mh
             tx0, ty0 = m_box[0] * kx, m_box[1] * ky
-            tw, th = (m_box[2] - m_box[0]) * kx, (m_box[3] - m_box[1]) * ky
+            th = (m_box[3] - m_box[1]) * ky
             cw, ch = s_box[2] - s_box[0], s_box[3] - s_box[1]
 
-            if fit == "match_height":
-                scale = th / ch
-            elif fit == "match_width":
-                scale = tw / cw
-            else:
-                scale = min(tw / cw, th / ch)
+            # Same top-to-bottom height as the master subject; feet on the master's lowest row.
+            # Width follows from the slave's own proportions (a wide master pose doesn't shrink it).
+            scale = th / ch
             nw, nh = max(1, round(cw * scale)), max(1, round(ch * scale))
-
-            ay = {"top": 0.0, "center": 0.5, "bottom": 1.0}[vertical_align]
-            if horizontal_align in ("center_of_mass", "feet"):
-                m_x = _anchor_x(m_mask, horizontal_align) * kx
-                s_x = _anchor_x(s_mask, horizontal_align) - s_box[0]
-                px = round(m_x - s_x * scale)
-            else:
-                ax = {"left": 0.0, "center": 0.5, "right": 1.0}[horizontal_align]
-                px = round(tx0 + (tw - nw) * ax)
-            py = round(ty0 + (th - nh) * ay)
+            px = round(_center_of_mass_x(m_mask) * kx - (_center_of_mass_x(s_mask) - s_box[0]) * scale)
+            py = round(ty0 + th - nh)
 
             crop = s_img[s_box[1]:s_box[3], s_box[0]:s_box[2]]
             crop_mask = s_mask[s_box[1]:s_box[3], s_box[0]:s_box[2]].to(s_img.dtype)
