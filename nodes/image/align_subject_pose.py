@@ -159,23 +159,29 @@ class AlignSubjectPoseNode:
 
     @staticmethod
     def _pose_face_anchor(image: np.ndarray) -> tuple[float, float]:
-        gray = cv2.cvtColor((image * 255.0).clip(0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        rows = np.indices(gray.shape)[0]
-        mask = ((gray > 20) & (rows < gray.shape[0] * 0.23)).astype(np.uint8)
-        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
-        candidates = []
-        for index in range(1, count):
-            area = stats[index, cv2.CC_STAT_AREA]
-            if area >= 20:
-                candidates.append((area, index))
-        if not candidates:
-            ys, xs = np.where(gray > 20)
-            return float(xs.mean()), float(ys.min())
-        _, index = min(
-            candidates,
-            key=lambda item: (stats[item[1], cv2.CC_STAT_TOP], -item[0]),
-        )
-        return float(centroids[index, 0]), float(centroids[index, 1])
+        mask = AlignSubjectPoseNode._pose_mask(image).astype(np.uint8)
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if count == 1:
+            raise ValueError("Could not find foreground content in the pose image")
+
+        areas = stats[:, cv2.CC_STAT_AREA]
+        body = 1 + int(np.argmax(areas[1:]))
+        body_top = stats[body, cv2.CC_STAT_TOP]
+        # Search above the body regardless of canvas padding. Measure small
+        # components relative to the body so resized landmark specks do not win.
+        minimum_area = max(4, areas[body] * 0.005)
+        head_candidates = [
+            index for index in range(1, count)
+            if stats[index, cv2.CC_STAT_TOP] < body_top and areas[index] >= minimum_area
+        ]
+        if head_candidates:
+            head = max(head_candidates, key=lambda index: areas[index])
+            return float(centroids[head, 0]), float(centroids[head, 1])
+
+        # Some renderers join the head to the skeleton. Use its top section.
+        head_height = max(1, round(stats[body, cv2.CC_STAT_HEIGHT] * 0.04))
+        ys, xs = np.where(labels[body_top : body_top + head_height] == body)
+        return float(xs.mean()), float(body_top + ys.mean())
 
     @staticmethod
     def _bottom_y(mask: np.ndarray) -> float:
