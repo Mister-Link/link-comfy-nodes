@@ -10,6 +10,7 @@ from .color import (
 from .image import (
     AddImageToBatchNode,
     AlignFramesToRootNode,
+    AlignSubjectPoseNode,
     AutoCropperNode,
     CropByBBoxNode,
     ImagePixelateNode,
@@ -68,6 +69,7 @@ from .wan import (
 __all__ = [
     "AddImageToBatchNode",
     "AlignFramesToRootNode",
+    "AlignSubjectPoseNode",
     "ApplyPaletteNode",
     "ShiftPoseFramesNode",
     "AdvancedStringConcat",

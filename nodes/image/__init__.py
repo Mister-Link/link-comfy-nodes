@@ -1,4 +1,5 @@
 from .align_frames_to_root import AlignFramesToRootNode
+from .align_subject_pose import AlignSubjectPoseNode
 from .auto_cropper import AutoCropperNode
 from .batch import AddImageToBatchNode
 from .crop_by_bbox import CropByBBoxNode

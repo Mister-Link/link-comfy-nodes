@@ -4,6 +4,7 @@ from pathlib import Path
 from .nodes import (
     AddImageToBatchNode,
     AlignFramesToRootNode,
+    AlignSubjectPoseNode,
     AdvancedStringConcat,
     ApplyPaletteNode,
     StringToListNode,
@@ -70,6 +71,7 @@ NODE_CLASS_MAPPINGS = {
     "Average Mask Region Size": AverageMaskRegionSizeNode,
     "Add Image to Batch": AddImageToBatchNode,
     "Align Frames to Root": AlignFramesToRootNode,
+    "Align Subject & Pose": AlignSubjectPoseNode,
     "Palettize": ApplyPaletteNode,
     "HybridMaMoMask Loader": HybridMaMoMaskLoader,
     "HybridMaMoMask Generate": HybridMaMoMaskGenerate,
@@ -131,6 +133,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Average Mask Region Size": "Average Mask Region Size",
     "Add Image to Batch": "Add Image to Batch",
     "Align Frames to Root": "Align Frames to Root",
+    "Align Subject & Pose": "Align Subject & Pose",
     "Palettize": "Apply Game Palette",
     "HybridMaMoMask Loader": "HybridMaMoMask Loader",
     "HybridMaMoMask Generate": "HybridMaMoMask Generate",
