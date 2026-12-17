@@ -38,7 +38,8 @@ class AlignSubjectPoseNode:
     by index: output i = subject i aligned to pose i, the shorter batch
     repeating. Alignment and crop are a consensus over the batch (median
     transform per subject image, one shared crop box), blank pose frames
-    ignored, so every frame lines up the same way. One batch out.
+    ignored, so every frame lines up the same way. Outputs: one aligned image
+    per subject image, one pose image per pose frame.
 
     The subject is scaled from its face-to-feet span, so large accessories do
     not shrink the person. The aligned subject keeps its edge/background
@@ -382,16 +383,16 @@ class AlignSubjectPoseNode:
         ]
         x0, y0, x1, y1 = self._padded_box(boxes, float(pad_factor))
 
-        padded = []
-        scales = []
-        for s_index, p_index in pairs:
+        # One aligned output per subject image, one pose output per pose frame
+        # (all cropped with the shared box).
+        cropped_subjects = []
+        for s_index in range(len(subjects)):
             aligned, _, fill = warped[s_index]
-            pose = poses[p_index]
-            padded.append((
-                self._crop_with_fill(aligned, x0, y0, x1, y1, fill),
-                self._crop_with_fill(pose, x0, y0, x1, y1, self._edge_color(pose)),
-            ))
-            scales.append(transforms[s_index][0])
+            cropped_subjects.append(self._crop_with_fill(aligned, x0, y0, x1, y1, fill))
+        cropped_poses = [
+            self._crop_with_fill(pose, x0, y0, x1, y1, self._edge_color(pose)) for pose in poses
+        ]
+        scales = [transforms[s][0] for s in range(len(subjects))]
 
         # Output size from width/height; the padded content is then fit into it
         # (edge-colored letterbox, never cropped).
@@ -401,10 +402,10 @@ class AlignSubjectPoseNode:
             width, height = self._wan_dimensions(width, height)
 
         aligned_outputs = [
-            self._resize_pad_edge_pixel(a, width, height, upscale_method, device) for a, _ in padded
+            self._resize_pad_edge_pixel(a, width, height, upscale_method, device) for a in cropped_subjects
         ]
         pose_outputs = [
-            self._resize_pad_edge_pixel(p, width, height, upscale_method, device) for _, p in padded
+            self._resize_pad_edge_pixel(p, width, height, upscale_method, device) for p in cropped_poses
         ]
 
         aligned_tensor = torch.from_numpy(np.stack(aligned_outputs, axis=0)).float()
