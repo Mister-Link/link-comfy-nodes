@@ -116,8 +116,12 @@ app.registerExtension({
     }
 
     function addSidebarButton() {
-      const sidebar = document.querySelector("nav.side-tool-bar-container");
-      if (!sidebar) {
+      // The sidebar's vertical icon list. Not the Templates button's parent: that
+      // is a flex-row wrapper, so a sibling there lands offscreen to its right.
+      const list =
+        document.querySelector('[data-testid="sidebar-top-group"]') ||
+        document.querySelector(".templates-tab-button")?.closest(".sidebar-item-group");
+      if (!list) {
         setTimeout(addSidebarButton, 1000);
         return;
       }
@@ -134,6 +138,8 @@ app.registerExtension({
       btn.setAttribute("data-pc-section", "root");
       btn.setAttribute("data-pd-tooltip", "true");
       btn.style.width = "100%";
+      btn.style.height = "var(--sidebar-item-height)"; // same as the built-in buttons
+      btn.style.flexShrink = "0";
       
       // Icon only, no label.
       btn.innerHTML = `
@@ -144,9 +150,6 @@ app.registerExtension({
 
       btn.onclick = toggleWindow;
 
-      // Last in the sidebar's icon list (the list the Templates button lives in).
-      const templateBtn = sidebar.querySelector(".templates-tab-button");
-      const list = templateBtn?.parentElement || sidebar;
       list.appendChild(btn);
     }
 
