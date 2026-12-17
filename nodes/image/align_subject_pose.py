@@ -344,7 +344,7 @@ class AlignSubjectPoseNode:
         batch_size = max(subjects.shape[0], poses.shape[0])
 
         # 1. align each subject onto its pose, 2. crop to content + margin,
-        # 3. pick the output size (Flux size from the padded aspect, if asked),
+        # 3. pick the output size (nearest Flux size to width/height, if asked),
         # 4. resize into it. Nothing is cropped after the margin is added.
         padded = []
         scales = []
@@ -358,11 +358,9 @@ class AlignSubjectPoseNode:
             scales.append(scale)
 
         if flux_dimensions:
-            padded_aspect = float(np.mean([a.shape[1] / a.shape[0] for a, _ in padded]))
-            width, height = min(
-                FLUX_KONTEXT_RESOLUTIONS,
-                key=lambda item: abs(padded_aspect - item[0] / item[1]),
-            )
+            # Output is the Flux size nearest the requested width/height; the padded
+            # content is then fit into it (edge-colored letterbox, never cropped).
+            width, height = self._flux_dimensions(width, height)
 
         aligned_outputs = [
             self._resize_pad_edge_pixel(a, width, height, upscale_method, device) for a, _ in padded
