@@ -10,8 +10,6 @@ from comfy.utils import common_upscale
 from nodes import MAX_RESOLUTION
 
 
-MAX_EXTRA_INPUTS = 8  # subject_image .. subject_image_8, pose_image .. pose_image_8
-
 FLUX_KONTEXT_RESOLUTIONS = [
     (672, 1568),
     (688, 1504),
@@ -36,11 +34,9 @@ FLUX_KONTEXT_RESOLUTIONS = [
 class AlignSubjectPoseNode:
     """Align a subject to an OpenPose frame using face and feet anchors.
 
-    Takes one or more subject images and one or more pose images (extra sockets
-    appear in the UI as you connect them; batches count as several images). All
-    subjects and all poses are flattened in socket order, then paired by index:
-    output i = subject i aligned to pose i, with the shorter list repeating.
-    Every output gets the same size, so the result is one batch.
+    subject_imgs and pose_imgs are IMAGE batches (1 or more frames each), paired
+    by index: output i = subject i aligned to pose i, the shorter batch
+    repeating. Every output gets the same size, so the result is one batch.
 
     The subject is scaled from its face-to-feet span, so large accessories do
     not shrink the person. The aligned subject keeps its edge/background
@@ -56,8 +52,8 @@ class AlignSubjectPoseNode:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "subject_image": ("IMAGE",),
-                "pose_image": ("IMAGE",),
+                "subject_imgs": ("IMAGE", {"tooltip": "Batch of subject images (1 or more)."}),
+                "pose_imgs": ("IMAGE", {"tooltip": "Batch of pose images (1 or more), paired with subject_imgs by index."}),
                 "width": (
                     "INT",
                     {"default": 688, "min": 1, "max": MAX_RESOLUTION, "step": 1},
@@ -102,26 +98,8 @@ class AlignSubjectPoseNode:
                                    "1 = maximum. The canvas grows if needed, so padding is never cut off.",
                     },
                 ),
-            },
-            "optional": {
-                **{f"subject_image_{i}": ("IMAGE",) for i in range(2, MAX_EXTRA_INPUTS + 1)},
-                **{f"pose_image_{i}": ("IMAGE",) for i in range(2, MAX_EXTRA_INPUTS + 1)},
-            },
+            }
         }
-
-    @staticmethod
-    def _gather(first: torch.Tensor, extra: dict, prefix: str) -> list[np.ndarray]:
-        """Frames from `first` then `prefix_2..N`, each IMAGE batch split into frames."""
-        tensors = [first] + [
-            extra[f"{prefix}_{i}"] for i in range(2, MAX_EXTRA_INPUTS + 1)
-            if extra.get(f"{prefix}_{i}") is not None
-        ]
-        frames = []
-        for tensor in tensors:
-            if tensor.ndim != 4:
-                raise ValueError(f"{prefix}: expected an IMAGE tensor")
-            frames.extend(tensor.detach().float().cpu().numpy())
-        return frames
 
     @staticmethod
     def _foreground_mask(image: np.ndarray) -> np.ndarray:
@@ -366,8 +344,8 @@ class AlignSubjectPoseNode:
 
     def align_subject_pose(
         self,
-        subject_image: torch.Tensor,
-        pose_image: torch.Tensor,
+        subject_imgs: torch.Tensor,
+        pose_imgs: torch.Tensor,
         width: int,
         height: int,
         upscale_method: str,
@@ -376,15 +354,14 @@ class AlignSubjectPoseNode:
         device: str,
         format: str,
         pad_factor: float,
-        **extra_images,
     ):
         if keep_proportion != "pad_edge_pixel":
             raise ValueError("Align Subject & Pose currently requires pad_edge_pixel")
 
         width, height = self._snap_dimensions(int(width), int(height), int(divisible_by))
 
-        subjects = self._gather(subject_image, extra_images, "subject_image")
-        poses = self._gather(pose_image, extra_images, "pose_image")
+        subjects = list(subject_imgs.detach().float().cpu().numpy())
+        poses = list(pose_imgs.detach().float().cpu().numpy())
         batch_size = max(len(subjects), len(poses))
 
         # 1. align each subject onto its pose, 2. crop to content + margin,
