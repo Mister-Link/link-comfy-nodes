@@ -8,6 +8,7 @@ let poller = new QueuePoller();
 
 // One entry per filename. A filename can have several (e.g. a cancelled
 // attempt and a newer one), so keep the most relevant.
+const PENDING_BACKGROUND = "#6b6334"; // faint yellow: queued, not started yet
 const STATUS_RANK = { downloading: 5, pending: 4, completed: 3, failed: 2, cancelled: 1 };
 
 function formatEta(seconds) {
@@ -276,7 +277,7 @@ export class WorkflowUI {
       if (progressFill) progressFill.style.width = "0%";
       const label = dlInfo.source === "hot-model-prefetch" ? "Waiting for R2" : "Pending";
       btnText.textContent = hovering ? "Skip ✕" : label;
-      btn.style.background = hovering ? "#733" : "#666";
+      btn.style.background = hovering ? "#733" : PENDING_BACKGROUND;
       btn.title = "Click to skip this model";
       setClickable(true);
     } else if (status === "completed") {
@@ -334,7 +335,7 @@ export class WorkflowUI {
     btn.style.cursor = "not-allowed";
     btn.dataset.state = "pending";
     btnText.textContent = "Pending";
-    btn.style.background = "#666";
+    btn.style.background = PENDING_BACKGROUND;
 
     const fail = (label) => {
       btnText.textContent = label;
