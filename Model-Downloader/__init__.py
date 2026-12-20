@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from decimal import Decimal, InvalidOperation
 import functools
 import glob
@@ -7,6 +8,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 
 from aiohttp import web
@@ -221,6 +223,49 @@ class WorkflowAnalyzer:
         return results, None
 
 
+# While a model the user asked for downloads, this file is kept fresh and the boot
+# preload (vast-config's fetch-r2-models) freezes itself to leave the connection free.
+PREFETCH_HOLD_FILE = os.environ.get("R2_PREFETCH_HOLD_FILE") or os.path.join(
+    os.path.expanduser("~"), ".cache", "r2-prefetch-hold"
+)
+PREFETCH_HOLD_FRESH_SECONDS = 10
+
+
+def _prefetch_held():
+    try:
+        return time.time() - os.path.getmtime(PREFETCH_HOLD_FILE) < PREFETCH_HOLD_FRESH_SECONDS
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _hold_prefetch():
+    done = threading.Event()
+
+    def beat():
+        while True:
+            try:
+                os.makedirs(os.path.dirname(PREFETCH_HOLD_FILE), exist_ok=True)
+                with open(PREFETCH_HOLD_FILE, "w"):
+                    pass
+                os.utime(PREFETCH_HOLD_FILE)
+            except OSError:
+                pass  # only costs speed
+            if done.wait(3):
+                return
+
+    thread = threading.Thread(target=beat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+        if not download_queue:  # otherwise the next click takes over
+            with contextlib.suppress(OSError):
+                os.remove(PREFETCH_HOLD_FILE)
+
+
 class Downloader:
     """Handles model downloads with bandwidth limiting."""
 
@@ -274,14 +319,15 @@ class Downloader:
         os.makedirs(target_dir, exist_ok=True)
 
         try:
-            if object_key:
-                Downloader._download_with_r2(
-                    object_key, target_dir, download_id, filename, expected_bytes
-                )
-            else:
-                Downloader._download_with_aria2c(
-                    url, target_dir, download_id, filename, max_speed_mbps
-                )
+            with _hold_prefetch():
+                if object_key:
+                    Downloader._download_with_r2(
+                        object_key, target_dir, download_id, filename, expected_bytes
+                    )
+                else:
+                    Downloader._download_with_aria2c(
+                        url, target_dir, download_id, filename, max_speed_mbps
+                    )
         except Exception as e:
             if download_id in active_downloads:
                 active_downloads[download_id]["status"] = "failed"
@@ -692,6 +738,7 @@ def _kill_file_holders(prefixes):
             if any(target.startswith(prefix) for prefix in prefixes):
                 try:
                     os.kill(int(pid), signal.SIGTERM)
+                    os.kill(int(pid), signal.SIGCONT)  # a paused process can't act on SIGTERM
                     killed += 1
                 except OSError:
                     pass
@@ -775,6 +822,8 @@ def _prefetch_status():
             "eta_seconds": max(0, (expected - downloaded) / speed) if expected and speed else None,
             "source": "hot-model-prefetch",
         }
+        if not speed and _prefetch_held():
+            downloads[download_id]["phase"] = f"Paused {downloads[download_id]['progress'].split('.')[0]}%"
     return downloads
 
 
