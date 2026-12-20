@@ -5,9 +5,14 @@ import numpy as np
 import torch
 from nodes import MAX_RESOLUTION
 
+from .body_joints import Body, character_body, load_detector, scale_between, skeleton_body
+
 
 class AlignSubjectPoseNode:
-    """Align each subject's face and feet to the original pose canvas.
+    """Match each subject's body size and head position to its pose.
+
+    Size comes from bone lengths, so crouched and jumping poses keep the right scale.
+    If the joints cannot be found, the outlines are compared instead.
 
     Return one image per subject. For a subject paired with several poses,
     use the median transform of its nonblank frames. Frame all visible subjects
@@ -102,35 +107,6 @@ class AlignSubjectPoseNode:
             raise ValueError("Could not find foreground content in the input image")
         return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
 
-    @classmethod
-    def _subject_face_anchor(cls, image: np.ndarray, box) -> tuple[float, float]:
-        hsv = cv2.cvtColor((image * 255.0).clip(0, 255).astype(np.uint8), cv2.COLOR_RGB2HSV)
-        hue, saturation, value = cv2.split(hsv)
-        # Purple/lilac skin is a useful cue for the illustrated subject used
-        # by this workflow. The fallback keeps the node usable for other art.
-        purple = ((hue > 125) & (hue < 170) & (saturation > 50) & (value > 60)).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(purple, 8)
-        x0, y0, x1, y1 = box
-        body_height = y1 - y0 + 1
-        candidates = []
-        for index in range(1, count):
-            x, y, width, height, area = stats[index]
-            if (
-                y0 <= y < y0 + 0.45 * body_height
-                and 0.017 * body_height <= width <= 0.08 * body_height
-                and 0.0003 * body_height**2 <= area <= 0.006 * body_height**2
-            ):
-                candidates.append((area, index))
-        if candidates:
-            _, index = min(candidates, key=lambda item: (stats[item[1], cv2.CC_STAT_TOP], -item[0]))
-            y0 = stats[index, cv2.CC_STAT_TOP]
-            y1 = y0 + stats[index, cv2.CC_STAT_HEIGHT] * 0.55
-            ys, xs = np.where(labels == index)
-            keep = ys <= y1
-            return float(xs[keep].mean()), float(ys[keep].mean())
-
-        return x0 + (x1 - x0) * 0.38, y0 + (y1 - y0) * 0.18
-
     @staticmethod
     def _pose_face_anchor(image: np.ndarray) -> tuple[float, float]:
         mask = AlignSubjectPoseNode._pose_mask(image).astype(np.uint8)
@@ -164,46 +140,41 @@ class AlignSubjectPoseNode:
         )
         return np.median(border, axis=0).astype(np.float32)
 
-    @classmethod
-    def _subject_anchors(cls, subject: np.ndarray):
-        """Face coordinates, visible box, and foreground mask of the subject."""
-        mask = cls._foreground_mask(subject)
-        box = cls._bbox(mask)
-        face_x, face_y = cls._subject_face_anchor(subject, box)
-        return face_x, face_y, box, mask
-
-    @classmethod
-    def _silhouette_anchors(cls, mask: np.ndarray, box):
-        """Head position from the outline alone, for comparing two characters.
-
-        Skin-color detection can land on the face in one image and on a raised fist in
-        the other, which wrecks the scale. The same measurement on both cannot disagree
-        that way. The head is centered under the top of the outline, whichever way the
-        character faces and however far the limbs reach.
-        """
+    @staticmethod
+    def _outline_head(mask: np.ndarray, box) -> tuple[float, float]:
+        """Head position from the outline alone, whichever way the character faces."""
         _, y0, _, y1 = box
-        height = y1 - y0 + 1
-        _, xs = np.where(mask[y0 : y0 + max(1, round(height * 0.18))])
-        return float(xs.mean()), y0 + (y1 - y0) * 0.18, box
+        _, xs = np.where(mask[y0 : y0 + max(1, round((y1 - y0 + 1) * 0.18))])
+        return float(xs.mean()), y0 + (y1 - y0) * 0.18
 
     @classmethod
-    def _pose_anchors(cls, pose: np.ndarray):
-        """Head coordinates and visible box of the skeleton or character."""
-        if not cls._is_skeleton(pose):
-            mask = cls._foreground_mask(pose)
-            return cls._silhouette_anchors(mask, cls._bbox(mask))
-        face_x, face_y = cls._pose_face_anchor(pose)
-        return face_x, face_y, cls._bbox(cls._pose_mask(pose))
+    def _character_anchors(cls, image: np.ndarray, detector):
+        """Outline head, visible box, body joints and foreground mask of a character."""
+        mask = cls._foreground_mask(image)
+        box = cls._bbox(mask)
+        body = character_body(detector, image, box) if detector else Body()
+        return cls._outline_head(mask, box), box, body, mask
+
+    @classmethod
+    def _skeleton_anchors(cls, pose: np.ndarray):
+        head = cls._pose_face_anchor(pose)
+        body = skeleton_body(pose)
+        body.head = head
+        return head, cls._bbox(cls._pose_mask(pose)), body
 
     @staticmethod
     def _transform(subject_anchors, pose_anchors) -> tuple[float, float, float]:
-        """Match the face-to-bottom span, independent of hat or limb width."""
-        s_face_x, s_face_y, (_, _, _, subject_bottom) = subject_anchors[:3]
-        p_face_x, p_face_y, (_, _, _, pose_bottom) = pose_anchors
-        if subject_bottom <= s_face_y or pose_bottom <= p_face_y:
-            raise ValueError("Align Subject & Pose needs visible body content below each face")
-        scale = (pose_bottom - p_face_y) / (subject_bottom - s_face_y)
-        return scale, p_face_x - scale * s_face_x, p_face_y - scale * s_face_y
+        """Match bone lengths and head position; fall back to the head-to-bottom span."""
+        s_head, s_box, s_body = subject_anchors[:3]
+        p_head, p_box, p_body = pose_anchors[:3]
+        scale = scale_between(s_body, p_body)
+        if scale is None:
+            if s_box[3] <= s_head[1] or p_box[3] <= p_head[1]:
+                raise ValueError("Align Subject & Pose needs visible body content below each face")
+            scale = (p_box[3] - p_head[1]) / (s_box[3] - s_head[1])
+        if s_body.head and p_body.head:
+            s_head, p_head = s_body.head, p_body.head
+        return scale, p_head[0] - scale * s_head[0], p_head[1] - scale * s_head[1]
 
     @staticmethod
     def _wan_dimensions(width, height):
@@ -218,10 +189,10 @@ class AlignSubjectPoseNode:
     @staticmethod
     def _canvas_transform(width, height, pose_anchors, subject_anchors, transforms, pad_factor):
         # Convert inclusive pixel-center boxes to outer edges before fitting.
-        boxes = [np.asarray(p[2]).reshape(2, 2) + [[-0.5], [0.5]]
+        boxes = [np.asarray(p[1]).reshape(2, 2) + [[-0.5], [0.5]]
                  for p in pose_anchors if p is not None]
         for i, (scale, dx, dy) in transforms.items():
-            box = np.asarray(subject_anchors[i][2]).reshape(2, 2) + [[-0.5], [0.5]]
+            box = np.asarray(subject_anchors[i][1]).reshape(2, 2) + [[-0.5], [0.5]]
             boxes.append(box * scale + [dx, dy])
 
         lo = np.min([box[0] for box in boxes], axis=0)
@@ -274,28 +245,26 @@ class AlignSubjectPoseNode:
         poses = list(pose_imgs.detach().float().cpu().numpy())
         batch_size = max(len(subjects), len(poses))
 
-        pose_anchors = [
-            self._pose_anchors(pose) if self._pose_mask(pose).any() else None for pose in poses
-        ]
-        if all(a is None for a in pose_anchors):
+        blank = [not self._pose_mask(pose).any() for pose in poses]
+        if all(blank):
             raise ValueError("Align Subject & Pose: every pose frame is blank (no skeleton or character found)")
-        subject_anchors = [self._subject_anchors(subject) for subject in subjects]
+        detector = load_detector()
+        pose_anchors = [
+            None if empty
+            else self._skeleton_anchors(pose) if self._is_skeleton(pose)
+            else self._character_anchors(pose, detector)
+            for pose, empty in zip(poses, blank)
+        ]
+        subject_anchors = [self._character_anchors(subject, detector) for subject in subjects]
         pairs = [(i % len(subjects), i % len(poses)) for i in range(batch_size)]
-
-        # A character pose is compared outline to outline, a skeleton face to face.
-        skeleton = [self._is_skeleton(pose) for pose in poses]
-        silhouettes = [self._silhouette_anchors(a[3], a[2]) for a in subject_anchors]
-
-        def match(s, p):
-            return self._transform((subject_anchors if skeleton[p] else silhouettes)[s], pose_anchors[p])
 
         transforms = {}
         for s_index in sorted({s for s, _ in pairs}):
             candidates = [
-                match(s_index, p)
+                self._transform(subject_anchors[s_index], pose_anchors[p])
                 for s, p in pairs if s == s_index and pose_anchors[p] is not None
             ] or [  # this subject only meets blank frames: use every skeleton frame
-                match(s_index, p) for p, a in enumerate(pose_anchors) if a is not None
+                self._transform(subject_anchors[s_index], a) for a in pose_anchors if a is not None
             ]
             transforms[s_index] = tuple(np.median(np.array(candidates), axis=0))
 
