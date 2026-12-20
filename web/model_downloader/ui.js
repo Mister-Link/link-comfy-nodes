@@ -285,6 +285,8 @@ export class WorkflowUI {
     const hovering = btn.dataset.hover === "1";
     btn.dataset.state = status;
     btn.style.opacity = status === "completed" ? ".3" : "1"; // dimmed only once it is really here
+    // Hidden on hover so the whole button turns the cancel color, not just the unfilled part.
+    if (progressFill) progressFill.style.visibility = hovering ? "hidden" : "visible";
 
     const setClickable = (clickable) => {
       btn.disabled = !clickable;
