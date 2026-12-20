@@ -715,12 +715,12 @@ export class WorkflowUI {
       btn.disabled = true;
       btn.style.opacity = ".3";
       btn.style.cursor = "not-allowed";
-      btnContainer.appendChild(btn);
-      return btnContainer;
     }
 
+    // "Found" rows get the handlers too: a download can start or still be running for
+    // them, and it must stay cancellable. Being disabled is what makes "Found" inert.
     if (model.available) {
-      btnText.textContent = "Download";
+      if (!model.exists) btnText.textContent = "Download";
       btn.onclick = () => {
         const state = btn.dataset.state;
         if (state === "downloading" || state === "pending") {
