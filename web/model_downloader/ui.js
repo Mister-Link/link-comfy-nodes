@@ -9,6 +9,8 @@ let poller = new QueuePoller();
 // One entry per filename. A filename can have several (e.g. a cancelled
 // attempt and a newer one), so keep the most relevant.
 const PENDING_BACKGROUND = "#6b6334"; // faint yellow: queued, not started yet
+// One width for every label, sized for the longest ("Waiting for R2", "99.9% · 59m").
+const ACTION_BUTTON_WIDTH = "calc(15ch + 18px)";
 const STATUS_RANK = { downloading: 5, pending: 4, completed: 3, failed: 2, cancelled: 1 };
 
 function formatEta(seconds) {
@@ -640,7 +642,7 @@ export class WorkflowUI {
 
   createActionButton(model) {
     const btnContainer = document.createElement("div");
-    btnContainer.style.cssText = "position:relative;min-width:80px;";
+    btnContainer.style.cssText = "position:relative;";
 
     const btn = document.createElement("button");
     btn.setAttribute("data-model", model.name);
@@ -651,7 +653,10 @@ export class WorkflowUI {
       border: "1px solid #777",
       borderRadius: "4px",
       cursor: "pointer",
-      minWidth: "80px",
+      width: ACTION_BUTTON_WIDTH,
+      boxSizing: "border-box",
+      whiteSpace: "nowrap",
+      fontFamily: "monospace",
       position: "relative",
       overflow: "hidden",
     });
