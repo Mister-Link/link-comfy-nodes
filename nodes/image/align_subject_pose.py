@@ -173,17 +173,32 @@ class AlignSubjectPoseNode:
         return face_x, face_y, box, mask
 
     @classmethod
+    def _silhouette_anchors(cls, mask: np.ndarray, box):
+        """Head position from the outline alone, for comparing two characters.
+
+        Skin-color detection can land on the face in one image and on a raised fist in
+        the other, which wrecks the scale. The same measurement on both cannot disagree
+        that way. The head is centered under the top of the outline, whichever way the
+        character faces and however far the limbs reach.
+        """
+        _, y0, _, y1 = box
+        height = y1 - y0 + 1
+        _, xs = np.where(mask[y0 : y0 + max(1, round(height * 0.18))])
+        return float(xs.mean()), y0 + (y1 - y0) * 0.18, box
+
+    @classmethod
     def _pose_anchors(cls, pose: np.ndarray):
-        """Face coordinates and visible box of the skeleton or character."""
+        """Head coordinates and visible box of the skeleton or character."""
         if not cls._is_skeleton(pose):
-            return cls._subject_anchors(pose)[:3]
+            mask = cls._foreground_mask(pose)
+            return cls._silhouette_anchors(mask, cls._bbox(mask))
         face_x, face_y = cls._pose_face_anchor(pose)
         return face_x, face_y, cls._bbox(cls._pose_mask(pose))
 
     @staticmethod
     def _transform(subject_anchors, pose_anchors) -> tuple[float, float, float]:
         """Match the face-to-bottom span, independent of hat or limb width."""
-        s_face_x, s_face_y, (_, _, _, subject_bottom), _ = subject_anchors
+        s_face_x, s_face_y, (_, _, _, subject_bottom) = subject_anchors[:3]
         p_face_x, p_face_y, (_, _, _, pose_bottom) = pose_anchors
         if subject_bottom <= s_face_y or pose_bottom <= p_face_y:
             raise ValueError("Align Subject & Pose needs visible body content below each face")
@@ -267,13 +282,20 @@ class AlignSubjectPoseNode:
         subject_anchors = [self._subject_anchors(subject) for subject in subjects]
         pairs = [(i % len(subjects), i % len(poses)) for i in range(batch_size)]
 
+        # A character pose is compared outline to outline, a skeleton face to face.
+        skeleton = [self._is_skeleton(pose) for pose in poses]
+        silhouettes = [self._silhouette_anchors(a[3], a[2]) for a in subject_anchors]
+
+        def match(s, p):
+            return self._transform((subject_anchors if skeleton[p] else silhouettes)[s], pose_anchors[p])
+
         transforms = {}
         for s_index in sorted({s for s, _ in pairs}):
             candidates = [
-                self._transform(subject_anchors[s_index], pose_anchors[p])
+                match(s_index, p)
                 for s, p in pairs if s == s_index and pose_anchors[p] is not None
             ] or [  # this subject only meets blank frames: use every skeleton frame
-                self._transform(subject_anchors[s_index], a) for a in pose_anchors if a is not None
+                match(s_index, p) for p, a in enumerate(pose_anchors) if a is not None
             ]
             transforms[s_index] = tuple(np.median(np.array(candidates), axis=0))
 
