@@ -1,5 +1,6 @@
 import { app } from "/scripts/app.js";
 import { WorkflowUI } from "./ui.js";
+import { ConnectionError, fetchJson } from "./http.js";
 import { ModelAPI } from "./models.js";
 import { watchWorkflow } from "./workflow.js";
 
@@ -94,16 +95,17 @@ app.registerExtension({
       }
 
       try {
-        const response = await fetch("/workflow_checker/analyze", {
+        const res = await fetchJson("/workflow_checker/analyze", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ workflow }),
         });
 
-        const res = await response.json();
-        res.ok ? uiInstance.showModels(res) : uiInstance.setError(res.reason || "Failed to analyze");
+        res.ok
+          ? uiInstance.showModels(res)
+          : uiInstance.setError(res.reason || res.error || "Could not check this workflow's models");
       } catch (e) {
-        uiInstance.setError(e.message || "Request failed");
+        uiInstance.setError(e.message || "Request failed", { retry: e instanceof ConnectionError });
       }
     }
 

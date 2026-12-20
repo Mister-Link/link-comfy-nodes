@@ -1,3 +1,4 @@
+import { fetchJson } from "./http.js";
 import { QueuePoller } from "./queue.js";
 import { setWorkflowChangeCallback } from "./workflow.js";
 
@@ -95,13 +96,11 @@ async function showAddModelDialog(defaultName = "", parentPanel) {
     msg.style.color = "#aaa";
 
     try {
-      const resp = await fetch("/workflow_checker/add_model", {
+      const result = await fetchJson("/workflow_checker/add_model", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ filename, path, size, url }),
       });
-
-      const result = await resp.json();
 
       if (result.ok) {
         msg.textContent = "Model added!";
@@ -115,7 +114,7 @@ async function showAddModelDialog(defaultName = "", parentPanel) {
         msg.style.color = "#f88";
       }
     } catch (err) {
-      msg.textContent = "Network error.";
+      msg.textContent = err.message;
       msg.style.color = "#f88";
     }
   };
@@ -229,6 +228,11 @@ export class WorkflowUI {
   }
 
   onQueueUpdate(queueState) {
+    // The poller only reports real answers, so this means ComfyUI is back.
+    if (this.retryWhenBack) {
+      this.retryWhenBack = false;
+      this.refreshCallback?.();
+    }
     this.queueState = queueState;
     this.updateButtonStates();
     this.notifyFinished();
@@ -333,12 +337,11 @@ export class WorkflowUI {
     btnText.textContent = "Cancelling…";
     btn.disabled = true;
     try {
-      const resp = await fetch("/workflow_checker/cancel_download", {
+      const result = await fetchJson("/workflow_checker/cancel_download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ download_id: downloadId }),
       });
-      const result = await resp.json();
       if (!result.ok) alert(result.error || "Cancel failed");
     } catch (err) {
       alert(`Cancel failed: ${err.message}`);
@@ -360,8 +363,9 @@ export class WorkflowUI {
     btnText.textContent = "Pending";
     btn.style.background = PENDING_BACKGROUND;
 
-    const fail = (label) => {
-      btnText.textContent = label;
+    const fail = (reason) => {
+      btnText.textContent = "Failed";
+      btn.title = reason;
       btn.style.background = "#f55";
       setTimeout(() => {
         btn.disabled = false;
@@ -373,7 +377,7 @@ export class WorkflowUI {
     };
 
     try {
-      const resp = await fetch("/workflow_checker/download_model", {
+      const result = await fetchJson("/workflow_checker/download_model", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -385,18 +389,17 @@ export class WorkflowUI {
           max_speed_mbps: maxDownloadSpeed || null,
         }),
       });
-      const result = await resp.json();
       if (result.ok) {
         btn.setAttribute("data-download-id", result.download_id);
         btn.disabled = false;
         btn.style.cursor = "pointer";
         poller.start();
       } else {
-        fail("Failed");
+        fail(result.error || "ComfyUI refused the download");
       }
     } catch (err) {
       console.error(err);
-      fail("Error");
+      fail(err.message);
     } finally {
       delete btn.dataset.starting;
     }
@@ -527,7 +530,7 @@ export class WorkflowUI {
 
     for (const model of toDownload) {
       try {
-        const resp = await fetch("/workflow_checker/download_model", {
+        const result = await fetchJson("/workflow_checker/download_model", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -539,8 +542,6 @@ export class WorkflowUI {
             max_speed_mbps: maxDownloadSpeed || null
           }),
         });
-
-        const result = await resp.json();
         if (result.ok) {
           const btn = document.querySelector(`button[data-model="${model.name}"]`);
           if (btn) {
@@ -549,6 +550,8 @@ export class WorkflowUI {
         }
       } catch (err) {
         console.error("Failed to start download:", model.name, err);
+        alert(`Could not start ${model.name}: ${err.message}`);
+        break; // the rest would most likely fail the same way
       }
 
       await new Promise(resolve => setTimeout(resolve, 200));
@@ -562,12 +565,15 @@ export class WorkflowUI {
       this.showError("No models found in workflow");
       return;
     }
+    this.retryWhenBack = false;
     this.currentModels = data.models;
     this.renderModels(data.models);
   }
 
-  setError(msg) {
-    this.showError(msg);
+  // retry: reload the list by itself once ComfyUI answers again.
+  setError(msg, { retry = false } = {}) {
+    this.showError(retry ? `${msg} This list will reload once ComfyUI answers.` : msg);
+    this.retryWhenBack = retry;
   }
 
   showError(text) {
