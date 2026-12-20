@@ -111,6 +111,15 @@ app.registerExtension({
       if (!uiInstance) {
         uiInstance = new WorkflowUI();
         uiInstance.setRefreshCallback(updateWorkflowAnalysis);
+        // Let ComfyUI's loader nodes see the new file, then recheck against the disk.
+        uiInstance.setDownloadedCallback(async () => {
+          try {
+            await app.refreshComboInNodes?.();
+          } catch (err) {
+            console.error("Could not refresh ComfyUI's model lists:", err);
+          }
+          await updateWorkflowAnalysis();
+        });
       }
       uiInstance.toggle();
     }

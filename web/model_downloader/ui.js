@@ -129,6 +129,8 @@ export class WorkflowUI {
     this.panel = document.createElement("div");
     this.currentModels = [];
     this.refreshCallback = null;
+    this.downloadedCallback = null;
+    this.unfinished = new Set(); // filenames seen pending or downloading
     this.queueState = {};
     
     Object.assign(this.panel.style, {
@@ -229,6 +231,23 @@ export class WorkflowUI {
   onQueueUpdate(queueState) {
     this.queueState = queueState;
     this.updateButtonStates();
+    this.notifyFinished();
+  }
+
+  // Called with models that just landed on disk.
+  setDownloadedCallback(callback) {
+    this.downloadedCallback = callback;
+  }
+
+  notifyFinished() {
+    const entries = Object.values(this.queueState.downloads || {});
+    const active = new Set(entries
+      .filter(d => d.status === "downloading" || d.status === "pending")
+      .map(d => d.filename));
+    const done = entries.some(d =>
+      d.status === "completed" && this.unfinished.has(d.filename) && !active.has(d.filename));
+    this.unfinished = active;
+    if (done) this.downloadedCallback?.();
   }
 
   updateButtonStates() {
@@ -246,7 +265,8 @@ export class WorkflowUI {
 
     for (const { downloadId, info: dlInfo } of byFile.values()) {
       const btn = document.querySelector(`button[data-model="${CSS.escape(dlInfo.filename || "")}"]`);
-      if (!btn) continue;
+      // While a click is being submitted, the queue still describes the last attempt.
+      if (!btn || btn.dataset.starting) continue;
       btn.setAttribute("data-download-id", downloadId);
       this.paintButton(btn, dlInfo);
     }
@@ -260,6 +280,7 @@ export class WorkflowUI {
     const status = dlInfo.status;
     const hovering = btn.dataset.hover === "1";
     btn.dataset.state = status;
+    btn.style.opacity = status === "completed" ? ".3" : "1"; // dimmed only once it is really here
 
     const setClickable = (clickable) => {
       btn.disabled = !clickable;
@@ -284,22 +305,21 @@ export class WorkflowUI {
       setClickable(true);
     } else if (status === "completed") {
       btnText.textContent = "Found";
-      btn.style.opacity = ".3";
       btn.style.background = "#555";
       if (progressFill) progressFill.style.width = "0%";
       btn.title = "";
       setClickable(false);
     } else if (status === "failed") {
-      btnText.textContent = "Failed";
-      btn.style.background = "#f55";
-      btn.title = "";
-      setClickable(false);
+      if (progressFill) progressFill.style.width = "0%";
+      btnText.textContent = hovering ? "Retry ↻" : "Failed";
+      btn.style.background = hovering ? "#555" : "#f55";
+      btn.title = `${dlInfo.error || "Download failed"}. Click to retry`;
+      setClickable(true);
     } else if (status === "cancelled") {
       // Back to a normal Download button; it can be started again.
       if (progressFill) progressFill.style.width = "0%";
       btnText.textContent = "Download";
       btn.style.background = "#555";
-      btn.style.opacity = "1";
       btn.title = "Cancelled. Click to download";
       setClickable(true);
     }
@@ -336,6 +356,7 @@ export class WorkflowUI {
     btn.disabled = true;
     btn.style.cursor = "not-allowed";
     btn.dataset.state = "pending";
+    btn.dataset.starting = "1";
     btnText.textContent = "Pending";
     btn.style.background = PENDING_BACKGROUND;
 
@@ -376,6 +397,8 @@ export class WorkflowUI {
     } catch (err) {
       console.error(err);
       fail("Error");
+    } finally {
+      delete btn.dataset.starting;
     }
   }
 

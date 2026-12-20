@@ -293,7 +293,13 @@ class Downloader:
 
     @staticmethod
     def _download_with_aria2c(url, target_dir, download_id, filename, max_speed_mbps):
-        """Download using aria2c and stream progress from its console output."""
+        """Download using aria2c and stream progress from its console output.
+
+        Written to <name>.part and renamed when complete, so neither this window nor
+        ComfyUI's model lists can mistake an unfinished file for the model.
+        """
+        final_path = os.path.join(target_dir, filename)
+        part_path = final_path + ".part"
         direct_url = Downloader.convert_hf_url(url)
         cmd = [
             "aria2c",
@@ -314,7 +320,7 @@ class Downloader:
             "-d",
             target_dir,
             "-o",
-            filename,
+            filename + ".part",
             direct_url,
         ]
 
@@ -333,19 +339,23 @@ class Downloader:
             percent = Downloader._parse_aria2c_progress(line)
             if percent is not None:
                 active_downloads[download_id]["progress"] = f"{percent:.0f}"
+                active_downloads[download_id]["eta_seconds"] = Downloader._parse_aria2c_eta(line)
 
         returncode = process.wait()
         _download_procs.pop(download_id, None)
-        final_path = os.path.join(target_dir, filename)
         if Downloader._cancel_requested(download_id):
-            Downloader._remove_partials([final_path, final_path + ".aria2"])
+            Downloader._remove_partials([part_path, part_path + ".aria2"])
             Downloader._mark_cancelled(download_id)
             return
         success = (
             returncode == 0
-            and os.path.exists(final_path)
-            and os.path.getsize(final_path) > 0
+            and os.path.exists(part_path)
+            and os.path.getsize(part_path) > 0
         )
+        if success:
+            os.replace(part_path, final_path)
+        elif download_id in active_downloads:
+            active_downloads[download_id]["error"] = f"Download failed (aria2c exit code {returncode})"
 
         Downloader._finalize(download_id, filename, target_dir, success)
 
@@ -379,7 +389,7 @@ class Downloader:
                 Downloader._mark_cancelled(download_id)
                 return
             partials = glob.glob(dest_tmp + "*")
-            downloaded = max((os.path.getsize(path) for path in partials), default=0)
+            downloaded = max((_bytes_on_disk(path) for path in partials), default=0)
             now = time.monotonic()
             elapsed = now - previous_time
             if elapsed > 0:
@@ -429,6 +439,15 @@ class Downloader:
             return None
 
         return min(100.0, max(0.0, (downloaded / total) * 100))
+
+    @staticmethod
+    def _parse_aria2c_eta(line):
+        """Seconds left from aria2c's 'ETA:1h2m3s', or None."""
+        match = re.search(r"ETA:(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", line)
+        if not match or not any(match.groups()):
+            return None
+        hours, minutes, seconds = (int(part or 0) for part in match.groups())
+        return hours * 3600 + minutes * 60 + seconds
 
     @staticmethod
     def _to_bytes(value, unit):
@@ -619,6 +638,16 @@ def _r2_object_exists(object_key):
     return any(basename == line.split()[-1] for line in result.stdout.splitlines() if line.strip())
 
 
+def _bytes_on_disk(path):
+    """Bytes actually written. Parallel downloads write several parts of the file at
+    once, so its apparent size can be near 100% while most of it is still a hole."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return 0
+    return min(info.st_size, info.st_blocks * 512)
+
+
 def _prefetch_paths():
     home = os.path.expanduser("~")
     return (
@@ -731,7 +760,7 @@ def _prefetch_status():
             }
             continue
 
-        downloaded = max(os.path.getsize(path) for path in partials)
+        downloaded = max(_bytes_on_disk(path) for path in partials)
         old_time, old_size = _prefetch_samples.get(download_id, (now, downloaded))
         elapsed = now - old_time
         speed = max(0.0, (downloaded - old_size) / elapsed) if elapsed > 0 else 0.0
@@ -803,6 +832,7 @@ async def download_model(request):
             "status": "pending",
             "progress": "0",
             "filename": filename,
+            "final_path": os.path.join(target_dir, filename),
             "bytes_downloaded": 0,
             "bytes_total": Downloader.size_to_bytes(
                 supplied_size or (entry.get("size", "") if entry else "")
@@ -884,6 +914,13 @@ async def queue_status(request):
 
     for download_id, info in active_downloads.items():
         filename = info.get("filename", "")
+        # Finished entries are history; the file on disk decides. Drop "completed" for a
+        # model that has since been deleted, and "failed"/"cancelled" for one that arrived.
+        on_disk = os.path.exists(info.get("final_path", ""))
+        if info.get("status") == "completed" and not on_disk:
+            continue
+        if info.get("status") in ("failed", "cancelled") and on_disk:
+            continue
         downloads[download_id] = {
             "status": info.get("status"),
             "progress": info.get("progress", "0"),
@@ -892,6 +929,7 @@ async def queue_status(request):
             "bytes_total": info.get("bytes_total", 0),
             "speed_bytes_per_second": info.get("speed_bytes_per_second", 0),
             "eta_seconds": info.get("eta_seconds"),
+            "error": info.get("error"),
         }
 
     # A click-initiated download owns the matching model's display state while it
