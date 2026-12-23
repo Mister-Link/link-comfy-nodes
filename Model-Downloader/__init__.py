@@ -125,11 +125,16 @@ class WorkflowAnalyzer:
 
     @staticmethod
     def extract_models(workflow):
-        """Map each referenced model filename to whether any *active* node uses it.
+        """Map each actual model widget value to whether any *active* node uses it.
 
         A node is inactive when it, or a subgraph node containing it, is bypassed
         or muted. The API-format prompt (_api_output) only contains nodes that
         will run, so everything in it counts as active.
+
+        Do not recurse through the complete serialized node here: ComfyUI stores
+        model catalog metadata (including download URLs and alternate filenames)
+        in ``properties.models``. Those entries describe available models, but
+        are not evidence that a model is selected or used by the workflow.
         """
         found = {}
 
@@ -147,12 +152,20 @@ class WorkflowAnalyzer:
             ):
                 yield os.path.basename(obj.strip())
 
+        def widget_values(node):
+            # ``widgets_values`` is the serialized graph's selected widget
+            # values. ``_widget_values_all`` is added from the live node for
+            # widgets converted to linked inputs whose serialized value is
+            # otherwise omitted.
+            for key in ("widgets_values", "_widget_values_all"):
+                yield from strings(node.get(key))
+
         def walk(nodes, parent_active):
             for node in nodes or []:
                 if not isinstance(node, dict):
                     continue
                 active = parent_active and node.get("mode", 0) not in WorkflowAnalyzer._INACTIVE_MODES
-                for name in strings(node, skip_subgraph=True):
+                for name in widget_values(node):
                     found[name] = found.get(name, False) or active
                 sub = node.get("subgraph")
                 if isinstance(sub, dict):
