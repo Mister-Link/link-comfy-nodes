@@ -141,6 +141,27 @@ class SCAILMaskedLatentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs a SCAIL-2 model"):
             MODULE._patch_model(FakeModel(object()))
 
+    def test_decode_restores_kept_pixels(self):
+        mask = torch.zeros(21, 32, 32)
+        mask[5:15] = 1  # shares a latent group with kept frames 15 and 16
+        mask[0, :8, :8] = 1
+        out, *_ = self.run_node(mask)
+        vae = types.SimpleNamespace(decode=lambda s: torch.full((1, 21, 32, 32, 3), 7.0))
+        (images,) = MODULE.SCAILMaskedDecode().decode(out, vae)
+        source = torch.arange(21).float().view(-1, 1, 1, 1).expand(-1, 32, 32, 3) / 100
+        expected = torch.where(mask[..., None] > 0.5, torch.tensor(7.0), source)
+        self.assertTrue(torch.equal(images, expected))
+        with self.assertRaisesRegex(ValueError, "no source frames"):
+            MODULE.SCAILMaskedDecode().decode(_base(), vae)
+
+    def test_decode_leaves_chunk_anchor_and_padding_to_the_sampler(self):
+        latent = _base()
+        latent["noise_mask"] = torch.ones(1, 1, 6, 4, 4)
+        latent["noise_mask"][:, :, :2] = 0
+        out, *_ = self.run_node(torch.zeros(30, 32, 32), latent, frames=30, video_frame_offset=37)
+        generated = out[MODULE.KEEP_KEY]["mask"].amax(dim=(1, 2)).nonzero().flatten().tolist()
+        self.assertEqual(generated, [0, 1, 2, 3, 4] + list(range(14, 21)))
+
     def test_mismatched_mask_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "mask has 7 frames"):
             self.run_node(torch.zeros(7, 32, 32))

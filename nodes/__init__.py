@@ -48,6 +48,7 @@ from .video import (
 )
 from .wan import (
     NativeWanPoseStrength,
+    SCAILMaskedDecode,
     SCAILMaskedLatent,
     ShiftPoseFramesNode,
     ShiftImageBatchNode,
@@ -92,6 +93,7 @@ __all__ = [
     "LoadFolderNode",
     "LoadModel",
     "NativeWanPoseStrength",
+    "SCAILMaskedDecode",
     "SCAILMaskedLatent",
     "PreviewAsMarkdown",
     "StringToListNode",

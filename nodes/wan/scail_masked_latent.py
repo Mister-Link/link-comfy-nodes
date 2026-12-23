@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 TEMPORAL_STRIDE = 4
 SPATIAL_STRIDE = 8
+KEEP_KEY = "scail_keep"  # samplers copy unknown latent keys through
 HISTORY_LATENT_FRAMES = 2  # 5 video frames, what SCAIL-2 was trained with
 FILL_BLEND = "blend neighbours"
 FILL_SOURCE = "keep source"
@@ -108,8 +109,8 @@ class SCAILMaskedLatent:
     DESCRIPTION = (
         "Experimental. Place between WanSCAILToVideo and a native sampler (KSampler): both the "
         "model and latent outputs must go to the sampler. White areas or frames are "
-        "regenerated, black ones follow the source video. Kept frames right after a regenerated "
-        "gap can decode with ghosting, so put the originals back (WAN Unloop Bridge does)."
+        "regenerated, black ones follow the source video. Decode with SCAIL "
+        "Masked Decode to get the kept frames back untouched."
     )
     RETURN_TYPES = ("LATENT", "MASK", "MODEL")
     RETURN_NAMES = ("latent", "actual_mask", "model")
@@ -245,6 +246,9 @@ class SCAILMaskedLatent:
             frames = torch.cat([frames, frames[-1:].repeat(missing, 1, 1, 1)], dim=0)
             mask = torch.cat([mask, torch.ones_like(mask[:1]).repeat(missing, 1, 1)], dim=0)
 
+        # Remembered for SCAILMaskedDecode, before any placeholder frames are filled in.
+        keep_frames, keep_mask = frames.cpu(), mask.cpu()
+
         if masked_frames == FILL_BLEND:
             frames = _blend_blank_frames(frames, (mask.amin(dim=(1, 2)) > 0.5).tolist())
 
@@ -263,8 +267,62 @@ class SCAILMaskedLatent:
             anchor = anchor.to(noise_mask)
             samples = torch.where(anchor < 0.5, base, samples)
             noise_mask = torch.minimum(noise_mask, anchor)
+            # Anchored areas come from the previous chunk, not from source_video.
+            anchored = _ungroup_mask((anchor[0, 0] < 0.5).float()).to(keep_mask)
+            keep_mask = torch.maximum(keep_mask, anchored)
 
         out = dict(latent)
         out["samples"] = samples
         out["noise_mask"] = noise_mask
+        out[KEEP_KEY] = {"frames": keep_frames, "mask": keep_mask}
         return (out, _ungroup_mask(noise_mask[0, 0]).cpu().float(), patched_model)
+
+
+class SCAILMaskedDecode:
+    """VAE decode that returns the source pixels wherever the mask said to keep them.
+
+    WAN's VAE decodes each frame relative to the previous ones, so kept frames after a
+    regenerated gap come out ghosted even though their latents are untouched.
+    """
+
+    CATEGORY = "conditioning/video_models"
+    EXPERIMENTAL = True
+    DESCRIPTION = (
+        "Experimental. Use instead of VAE Decode after sampling a SCAIL Masked Latent. White mask "
+        "areas come from the sampler, black ones are the original source_video pixels."
+    )
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("frames",)
+    FUNCTION = "decode"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": (
+                    "LATENT",
+                    {"tooltip": "Sampler output that started from SCAIL Masked Latent."},
+                ),
+                "vae": ("VAE",),
+            }
+        }
+
+    def decode(self, samples, vae):
+        keep = samples.get(KEEP_KEY)
+        if keep is None:
+            raise ValueError(
+                "This latent has no source frames attached. Connect the sampler that uses "
+                "SCAIL Masked Latent's latent output directly to this node."
+            )
+        images = vae.decode(samples["samples"])
+        if images.ndim == 4:
+            images = images.unsqueeze(0)
+        frames = keep["frames"].to(images)
+        if images.shape[1:] != frames.shape:
+            raise ValueError(
+                f"Decoded video is {tuple(images.shape[1:])} but the source frames are "
+                f"{tuple(frames.shape)}. Do not resize or trim the latent before decoding."
+            )
+        regenerate = keep["mask"].to(images.device)[None, ..., None] > 0.5
+        images = torch.where(regenerate, images, frames[None])
+        return (images.flatten(0, 1),)
