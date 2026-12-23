@@ -63,7 +63,8 @@ class SCAILMaskedLatent:
     EXPERIMENTAL = True
     DESCRIPTION = (
         "Experimental. Place between WanSCAILToVideo's latent output and a native sampler "
-        "(KSampler). White mask areas/frames are regenerated, black ones stay as the source video."
+        "(KSampler). White frames are regenerated, black ones stay as the source video. Works for "
+        "whole frames; masking only part of a frame gave garbage in testing."
     )
     RETURN_TYPES = ("LATENT", "MASK")
     RETURN_NAMES = ("latent", "actual_mask")
