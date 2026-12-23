@@ -65,6 +65,8 @@ from .wan import (
     WANUnloopFrames,
     WANLoopBridge,
     WANUnloopBridge,
+    WANLoopBridgeExperimental,
+    WANUnloopBridgeExperimental,
     WANUnconnectFrames,
 )
 
@@ -126,5 +128,7 @@ __all__ = [
     "WANUnloopFrames",
     "WANLoopBridge",
     "WANUnloopBridge",
+    "WANLoopBridgeExperimental",
+    "WANUnloopBridgeExperimental",
     "WANUnconnectFrames",
 ]

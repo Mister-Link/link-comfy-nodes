@@ -62,6 +62,8 @@ from .nodes import (
     WANUnloopFrames,
     WANLoopBridge,
     WANUnloopBridge,
+    WANLoopBridgeExperimental,
+    WANUnloopBridgeExperimental,
     WANUnconnectFrames,
 )
 
@@ -126,6 +128,8 @@ NODE_CLASS_MAPPINGS = {
     "WAN Unloop Frames": WANUnloopFrames,
     "WAN Loop Bridge": WANLoopBridge,
     "WAN Unloop Bridge": WANUnloopBridge,
+    "WAN Loop Bridge (Experimental)": WANLoopBridgeExperimental,
+    "WAN Unloop Bridge (Experimental)": WANUnloopBridgeExperimental,
     "WAN Unconnect Frames": WANUnconnectFrames,
 }
 
@@ -188,6 +192,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WAN Connect Frames": "WAN Connect Frames",
     "WAN Loop Frames": "WAN Loop Frames",
     "WAN Unloop Frames": "WAN Unloop Frames",
+    "WAN Loop Bridge (Experimental)": "WAN Loop Bridge (Experimental)",
+    "WAN Unloop Bridge (Experimental)": "WAN Unloop Bridge (Experimental)",
     "WAN Unconnect Frames": "WAN Unconnect Frames",
 }
 
