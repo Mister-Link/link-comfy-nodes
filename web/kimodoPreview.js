@@ -448,11 +448,12 @@ const NODE_CONFIG = {
     extensionName: "kimodo.t2m",
     widgetType: "KIMODO_T2M_PREVIEW",
     saveEndpoint: "/kimodo_t2m/export_fbx",
-    fixedPreviewHeight: 512,
+    minPreviewHeight: 320,
+    defaultSize: [512, 760],
   },
 };
 
-function wireTextWidgets(nodeType, labels) {
+function wireTextWidgets(nodeType, labels, { keepSize = false } = {}) {
   const onNodeCreated = nodeType.prototype.onNodeCreated;
   nodeType.prototype.onNodeCreated = function() {
     const r = onNodeCreated?.apply(this, arguments);
@@ -463,7 +464,11 @@ function wireTextWidgets(nodeType, labels) {
         widget.computeSize = width => [width, 58];
         if (widget.inputEl) widget.inputEl.placeholder = placeholder;
       }
-      this.setSize(this.computeSize());
+      const min = this.computeSize();
+      // keepSize: only grow, so a size restored from a saved workflow survives.
+      this.setSize(keepSize
+        ? [Math.max(this.size[0], min[0]), Math.max(this.size[1], min[1])]
+        : min);
       this.setDirtyCanvas(true, true);
     };
     requestAnimationFrame(applyHeights);
@@ -513,9 +518,14 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
 
     const widget = this.addDOMWidget("preview", widgetType, iframe, {
       getValue() { return ""; },
-      setValue() {}
+      setValue() {},
+      ...(options.minPreviewHeight && { getMinHeight: () => options.minPreviewHeight }),
     });
-    widget.computeSize = w => [w || 512, options.fixedPreviewHeight || (w || 512) * 1.05];
+    // A widget with computeSize gets a fixed height; without it, the preview
+    // fills the node's spare height and is independent of the node's width.
+    if (!options.minPreviewHeight) {
+      widget.computeSize = w => [w || 512, (w || 512) * 1.05];
+    }
     widget.element = iframe;
     this.motionViewerIframe = iframe;
     this.motionViewerReady = false;
@@ -579,7 +589,7 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
       });
       saveButton.serialize = false;
       saveButton.disabled = true;
-      this.setSize([512, 600]);
+      this.setSize(options.defaultSize || [512, 600]);
     }
 
     const onExecuted = this.onExecuted;
@@ -644,11 +654,8 @@ app.registerExtension({
   name: NODE_CONFIG["Kimodo T2M"].extensionName,
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "Kimodo T2M") return;
-    wireTextWidgets(nodeType, { text: "Motion description" });
-    wirePreviewNode(
-      nodeType,
-      NODE_CONFIG["Kimodo T2M"].widgetType,
-      { saveEndpoint: NODE_CONFIG["Kimodo T2M"].saveEndpoint },
-    );
+    const config = NODE_CONFIG["Kimodo T2M"];
+    wireTextWidgets(nodeType, { text: "Motion description" }, { keepSize: true });
+    wirePreviewNode(nodeType, config.widgetType, config);
   }
 });
