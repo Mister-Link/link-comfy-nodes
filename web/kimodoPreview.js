@@ -456,7 +456,9 @@ const NODE_CONFIG = {
     widgetType: "TEXT_TO_MOTION_PREVIEW",
     saveEndpoint: "/text_to_motion/export_fbx",
     minPreviewHeight: 320,
-    defaultSize: [512, 760],
+    previewHeight: 512,
+    defaultSize: [512, 820],
+    fitInitialSize: true,
   },
 };
 
@@ -490,7 +492,7 @@ function wireT2MControls(nodeType) {
       for (const name of names) {
         setT2MWidgetVisible(this, name, active.has(name));
       }
-      this.setSize([this.size[0], Math.max(this.size[1], this.computeSize()[1])]);
+      this.setSize([this.size[0], this.computeSize()[1]]);
       this.setDirtyCanvas(true, true);
     };
     if (modelWidget) {
@@ -579,6 +581,7 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
       getValue() { return ""; },
       setValue() {},
       ...(options.minPreviewHeight && { getMinHeight: () => options.minPreviewHeight }),
+      ...(options.previewHeight && { getHeight: () => options.previewHeight }),
     });
     // A widget with computeSize gets a fixed height; without it, the preview
     // fills the node's spare height and is independent of the node's width.
@@ -649,6 +652,12 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
       saveButton.serialize = false;
       saveButton.disabled = true;
       this.setSize(options.defaultSize || [512, 600]);
+    }
+    if (options.fitInitialSize) {
+      requestAnimationFrame(() => {
+        this.setSize([this.size[0], this.computeSize()[1]]);
+        this.setDirtyCanvas(true, true);
+      });
     }
 
     const onExecuted = this.onExecuted;
