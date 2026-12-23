@@ -216,6 +216,16 @@ def _fbx_filename(prefix: str, seed: int) -> str:
             f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.fbx")
 
 
+def _t2m_filename(prefix: str, tz_offset: float | None = None) -> str:
+    """e.g. motion-dec-22-2026-21-15-32.fbx
+
+    tz_offset is the browser's Date.getTimezoneOffset() (minutes behind UTC), so
+    the name uses the user's local time even when the server runs on UTC.
+    """
+    when = time.localtime() if tz_offset is None else time.gmtime(time.time() - tz_offset * 60)
+    return f"{_safe_stem(prefix)}-{time.strftime('%b-%d-%Y-%H-%M-%S', when).lower()}.fbx"
+
+
 def _write_fbx(motion: KimodoMotionData, output_path: Path) -> None:
     """Write one FBX through the isolated SDK worker."""
     rot_matrices = motion.global_rot_mats[:, SOMA30_FOR_SMPL22]
@@ -268,12 +278,12 @@ def _get_t2m_motion(token: str):
     return entry[1], entry[2]
 
 
-def _export_t2m_bytes(token: str):
+def _export_t2m_bytes(token: str, tz_offset: float | None = None):
     entry = _get_t2m_motion(token)
     if entry is None:
         raise KeyError("This Kimodo T2M result has expired. Run the node again.")
     motion, filename_prefix = entry
-    filename = _fbx_filename(filename_prefix, motion.seed)
+    filename = _t2m_filename(filename_prefix, tz_offset)
     temp_dir = Path(tempfile.mkdtemp(prefix="kimodo_t2m_download_"))
     output_path = temp_dir / filename
     try:
@@ -421,9 +431,9 @@ class KimodoT2M:
                 "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1,
                                             "tooltip": "Metres travelled along the path."}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF}),
-                "text_guidance": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 6.0, "step": 0.1,
+                "text_guidance": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 6.0, "step": 0.1,
                                               "tooltip": "How hard it pushes toward the prompt."}),
-                "filename_prefix": ("STRING", {"default": "kimodo_motion"}),
+                "filename_prefix": ("STRING", {"default": "motion"}),
             }
         }
 
@@ -454,7 +464,10 @@ if PromptServer is not None and web is not None:
             token = str(body.get("token", ""))
             if not token:
                 return web.json_response({"error": "Missing Kimodo T2M export token."}, status=400)
-            filename, data = await asyncio.to_thread(_export_t2m_bytes, token)
+            tz_offset = body.get("tz_offset")
+            if not isinstance(tz_offset, (int, float)) or abs(tz_offset) > 24 * 60:
+                tz_offset = None
+            filename, data = await asyncio.to_thread(_export_t2m_bytes, token, tz_offset)
             return web.Response(
                 body=data,
                 content_type="application/octet-stream",

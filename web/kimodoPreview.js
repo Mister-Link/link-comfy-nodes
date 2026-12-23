@@ -560,7 +560,7 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
           const response = await fetch(api.apiURL(options.saveEndpoint), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token }),
+            body: JSON.stringify({ token, tz_offset: new Date().getTimezoneOffset() }),
           });
           if (!response.ok) {
             let detail = `Export failed (${response.status})`;
@@ -570,7 +570,7 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
           const blob = await response.blob();
           const disposition = response.headers.get("Content-Disposition") || "";
           const match = disposition.match(/filename="?([^";]+)"?/i);
-          const filename = match ? match[1] : "kimodo_motion.fbx";
+          const filename = match ? match[1] : "motion.fbx";
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
