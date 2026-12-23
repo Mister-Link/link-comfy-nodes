@@ -11,7 +11,7 @@ export function watchWorkflow(app) {
     const found = new Set();
     const modelExtensions = [".safetensors", ".pth"];
 
-    for (const node of graphData.nodes || []) {
+    for (const node of graphData?.nodes || []) {
       const traverse = (obj) => {
         if (typeof obj === "string") {
           const lower = obj.toLowerCase();
