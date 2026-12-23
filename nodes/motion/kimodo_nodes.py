@@ -1,4 +1,4 @@
-"""Kimodo (NVIDIA kinematic motion diffusion) nodes for ComfyUI.
+"""Kimodo (NVIDIA kinematic motion diffusion) backend for Text to Motion (T2M).
 
 Generation runs in a persistent worker process (kimodo_worker.py) that keeps the
 model loaded and exits by itself after an idle period (KIMODO_IDLE_SECONDS,
@@ -9,7 +9,7 @@ Worker Python: KIMODO_PYTHON if set, else ~/kimodo-venv/bin/python if it exists
 ComfyUI's interpreter. The vast image installs kimodo into ComfyUI's venv with
 --no-deps; it runs on transformers 4.57.
 
-Models download on the first Kimodo Generate, not at install time (~16 GB):
+Models download on the first Kimodo generation, not at install time (~16 GB):
   models/kimodo/text_encoders/ (ungated Llama mirror, no HF login needed):
     NousResearch/Meta-Llama-3-8B-Instruct
     McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp   (adapter_config.json
@@ -24,14 +24,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import asyncio
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,13 +38,6 @@ try:
     import folder_paths
 except ImportError:  # pragma: no cover - outside ComfyUI
     folder_paths = None
-
-try:
-    from aiohttp import web
-    from server import PromptServer
-except ImportError:  # pragma: no cover - outside ComfyUI
-    web = None
-    PromptServer = None
 
 ROOT = Path(__file__).resolve().parent
 MODEL_NAME = "Kimodo-SOMA-RP-v1.2"
@@ -211,11 +201,6 @@ def _safe_stem(text: str) -> str:
     return (stem or "motion")[:48]
 
 
-def _fbx_filename(prefix: str, seed: int) -> str:
-    return (f"{_safe_stem(prefix)}_{int(seed)}_"
-            f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.fbx")
-
-
 def _t2m_filename(prefix: str, tz_offset: float | None = None) -> str:
     """e.g. motion-dec-22-2026-21-15-32.fbx
 
@@ -253,228 +238,41 @@ def _write_fbx(motion: KimodoMotionData, output_path: Path) -> None:
         raise RuntimeError(f"FBX export failed: {output_path}")
 
 
-_T2M_EXPORTS = {}
-_T2M_EXPORTS_LOCK = threading.Lock()
-_T2M_EXPORT_TTL = 60 * 60
-
-
-def _remember_t2m_motion(motion: KimodoMotionData, filename_prefix: str) -> str:
-    token = uuid.uuid4().hex
-    now = time.time()
-    with _T2M_EXPORTS_LOCK:
-        stale = [key for key, (created, _, _) in _T2M_EXPORTS.items()
-                 if now - created > _T2M_EXPORT_TTL]
-        for key in stale:
-            _T2M_EXPORTS.pop(key, None)
-        _T2M_EXPORTS[token] = (now, motion, filename_prefix)
-    return token
-
-
-def _get_t2m_motion(token: str):
-    with _T2M_EXPORTS_LOCK:
-        entry = _T2M_EXPORTS.get(token)
-    if not entry or time.time() - entry[0] > _T2M_EXPORT_TTL:
-        return None
-    return entry[1], entry[2]
-
-
-def _export_t2m_bytes(token: str, tz_offset: float | None = None):
-    entry = _get_t2m_motion(token)
-    if entry is None:
-        raise KeyError("This Kimodo T2M result has expired. Run the node again.")
-    motion, filename_prefix = entry
-    filename = _t2m_filename(filename_prefix, tz_offset)
-    temp_dir = Path(tempfile.mkdtemp(prefix="kimodo_t2m_download_"))
-    output_path = temp_dir / filename
+def generate_motion(text, duration, path_shape, path_length, seed, text_guidance) -> KimodoMotionData:
+    out_dir = Path(tempfile.mkdtemp(prefix="kimodo_"))
+    out_path = out_dir / "motion.npz"
+    ensure_models()
+    t0 = time.time()
+    resp = _WORKER.request({
+        "model": MODEL_NAME,
+        "prompt": text.strip(),
+        "duration": float(duration),
+        "seed": int(seed),
+        "steps": 100,
+        "cfg_text": float(text_guidance),
+        "cfg_constraint": 2.0,
+        "postprocess": True,
+        "waypoints": _path(path_shape, path_length, 0.35 * float(path_length)),
+        "out": str(out_path),
+    })
+    if not resp.get("ok"):
+        raise RuntimeError(f"Kimodo generation failed: {resp.get('error')}")
+    with np.load(out_path) as d:
+        data = {k: d[k] for k in d.files}
     try:
-        _write_fbx(motion, output_path)
-        return filename, output_path.read_bytes()
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def _motion_preview_json(motion: KimodoMotionData) -> dict:
-    return {
-        "xyz": np.round(motion.xyz, 4).reshape(-1).tolist(),
-        "num_frames": int(motion.xyz.shape[0]),
-        "num_joints": int(motion.xyz.shape[1]),
-        "fps": float(motion.fps),
-        "text": motion.text,
-        "bones": motion.bones,
-    }
-
-
-class KimodoGenerate:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
-                "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5,
-                                       "tooltip": "Seconds (30 fps)."}),
-                "path_shape": (PATH_SHAPES, {"default": "none",
-                                             "tooltip": "Optional root path on the ground. none = model decides."}),
-                "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1,
-                                          "tooltip": "Metres travelled along the path (curves bend 35% of this sideways)."}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF}),
-                "text_guidance": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 6.0, "step": 0.1,
-                                            "tooltip": "How hard it pushes toward the prompt. Lower = calmer, "
-                                                       "less exaggerated motion; higher = more literal/stylised."}),
-            }
-        }
-
-    RETURN_TYPES = ("KIMODO_MOTION",)
-    RETURN_NAMES = ("motion",)
-    FUNCTION = "generate"
-    CATEGORY = "Motion/Kimodo"
-
-    def generate(self, text, duration, path_shape, path_length, seed, text_guidance):
-        out_dir = Path(tempfile.mkdtemp(prefix="kimodo_"))
-        out_path = out_dir / "motion.npz"
-        ensure_models()
-        t0 = time.time()
-        resp = _WORKER.request({
-            "model": MODEL_NAME,
-            "prompt": text.strip(),
-            "duration": float(duration),
-            "seed": int(seed),
-            "steps": 100,
-            "cfg_text": float(text_guidance),
-            "cfg_constraint": 2.0,
-            "postprocess": True,
-            "waypoints": _path(path_shape, path_length, 0.35 * float(path_length)),
-            "out": str(out_path),
-        })
-        if not resp.get("ok"):
-            raise RuntimeError(f"Kimodo generation failed: {resp.get('error')}")
-        with np.load(out_path) as d:
-            data = {k: d[k] for k in d.files}
-        try:
-            out_path.unlink()
-            out_dir.rmdir()
-        except OSError:
-            pass
-        parents = data["parents"].tolist()
-        print(f"[Kimodo] {resp['frames']} frames in {time.time() - t0:.1f}s: {text.strip()[:60]!r}", flush=True)
-        return (
-            KimodoMotionData(
-                text=text.strip(),
-                seed=int(seed),
-                fps=float(data["fps"][0]),
-                xyz=data["posed_joints"].astype(np.float32),
-                bones=[(int(p), int(c)) for c, p in enumerate(parents) if p >= 0],
-                root_positions=data["root_positions"].astype(np.float32),
-                global_rot_mats=data["global_rot_mats"].astype(np.float32),
-                foot_contacts=data["foot_contacts"],
-            ),
-        )
-
-
-class KimodoPreviewAnimation:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {"motion": ("KIMODO_MOTION",)}}
-
-    RETURN_TYPES = ()
-    FUNCTION = "preview"
-    CATEGORY = "Motion/Kimodo"
-    OUTPUT_NODE = True
-
-    def preview(self, motion: KimodoMotionData):
-        motion_json = _motion_preview_json(motion)
-        return {"ui": {"motion_data": [json.dumps(motion_json)]}, "result": ()}
-
-
-class KimodoExportFBX:
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "motion": ("KIMODO_MOTION",),
-                "filename_prefix": ("STRING", {"default": "kimodo_motion"}),
-            }
-        }
-
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("fbx_path",)
-    FUNCTION = "export"
-    CATEGORY = "Motion/Kimodo"
-    OUTPUT_NODE = True
-
-    def export(self, motion: KimodoMotionData, filename_prefix: str):
-        out_root = Path(folder_paths.get_output_directory()) if folder_paths else ROOT / "output"
-        output_dir = out_root / "kimodo"
-        filename = _fbx_filename(filename_prefix, motion.seed)
-        output_path = output_dir / filename
-        _write_fbx(motion, output_path)
-        relative = output_path.relative_to(out_root)
-        href = f"/view?filename={relative.name}&subfolder={relative.parent.as_posix()}&type=output"
-        print(f"[Kimodo] Wrote FBX {output_path}", flush=True)
-        return {
-            "ui": {"text": [f'<a href="{href}" download="{filename}">Download: {filename}</a>']},
-            "result": (str(output_path),),
-        }
-
-
-class KimodoT2M:
-    """Experimental all-in-one Kimodo text-to-motion node."""
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
-                "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5,
-                                         "tooltip": "Seconds (30 fps)."}),
-                "path_shape": (PATH_SHAPES, {"default": "none",
-                                              "tooltip": "Optional root path on the ground. none = model decides."}),
-                "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1,
-                                            "tooltip": "Metres travelled along the path."}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF}),
-                "text_guidance": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 6.0, "step": 0.1,
-                                              "tooltip": "How hard it pushes toward the prompt."}),
-                "filename_prefix": ("STRING", {"default": "motion"}),
-            }
-        }
-
-    RETURN_TYPES = ()
-    FUNCTION = "generate"
-    CATEGORY = "Motion/Kimodo/Experimental"
-    OUTPUT_NODE = True
-
-    def generate(self, text, duration, path_shape, path_length, seed, text_guidance, filename_prefix):
-        motion = KimodoGenerate().generate(
-            text, duration, path_shape, path_length, seed, text_guidance
-        )[0]
-        token = _remember_t2m_motion(motion, filename_prefix)
-        return {
-            "ui": {
-                "motion_data": [json.dumps(_motion_preview_json(motion))],
-                "t2m_export_token": [token],
-            },
-            "result": (),
-        }
-
-
-if PromptServer is not None and web is not None:
-    @PromptServer.instance.routes.post("/kimodo_t2m/export_fbx")
-    async def kimodo_t2m_export_fbx(request):
-        try:
-            body = await request.json()
-            token = str(body.get("token", ""))
-            if not token:
-                return web.json_response({"error": "Missing Kimodo T2M export token."}, status=400)
-            tz_offset = body.get("tz_offset")
-            if not isinstance(tz_offset, (int, float)) or abs(tz_offset) > 24 * 60:
-                tz_offset = None
-            filename, data = await asyncio.to_thread(_export_t2m_bytes, token, tz_offset)
-            return web.Response(
-                body=data,
-                content_type="application/octet-stream",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
-        except Exception as exc:
-            print(f"[Kimodo T2M] On-demand FBX export failed: {exc}", file=sys.stderr, flush=True)
-            return web.json_response({"error": str(exc)}, status=500)
+        out_path.unlink()
+        out_dir.rmdir()
+    except OSError:
+        pass
+    parents = data["parents"].tolist()
+    print(f"[Kimodo] {resp['frames']} frames in {time.time() - t0:.1f}s: {text.strip()[:60]!r}", flush=True)
+    return KimodoMotionData(
+        text=text.strip(),
+        seed=int(seed),
+        fps=float(data["fps"][0]),
+        xyz=data["posed_joints"].astype(np.float32),
+        bones=[(int(p), int(c)) for c, p in enumerate(parents) if p >= 0],
+        root_positions=data["root_positions"].astype(np.float32),
+        global_rot_mats=data["global_rot_mats"].astype(np.float32),
+        foot_contacts=data["foot_contacts"],
+    )

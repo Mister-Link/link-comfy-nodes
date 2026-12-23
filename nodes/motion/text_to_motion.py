@@ -1,9 +1,7 @@
-"""Experimental all-in-one Text to Motion node.
+"""All-in-one Text to Motion node: generate, preview and export for every backend.
 
-The node keeps the Generate/Preview/Export workflow in one place while leaving
-the existing model-specific nodes untouched.  HybridMaMoMask still accepts its
-existing loader output as an optional model input; CAR-T2M is loaded lazily from
-the separately installed ComfyUI-CAR-T2M custom node.
+Kimodo and HybridMaMoMask live beside this file. CAR-T2M's code is loaded lazily
+from the separately installed ComfyUI-CAR-T2M checkout, which adds no nodes itself.
 """
 
 from __future__ import annotations
@@ -23,13 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
-from . import hybrid_mamomask
-from .hybrid_mamomask import HybridMaMoMaskGenerate
-from .kimodo_nodes import (
-    KimodoGenerate,
-    _t2m_filename,
-    _write_fbx as _write_kimodo_fbx,
-)
+from . import hybrid_mamomask, kimodo_nodes
+from .kimodo_nodes import _t2m_filename, _write_fbx as _write_kimodo_fbx
 
 try:
     from aiohttp import web
@@ -56,7 +49,6 @@ _T2M_EXPORT_TTL = 60 * 60
 class TextToMotionData:
     backend: str
     motion: object
-    model: object = None
 
 
 def _load_car_module():
@@ -85,7 +77,7 @@ def _preview_json(motion) -> dict:
         "num_joints": int(motion.xyz.shape[1]),
         "fps": float(motion.fps),
         "text": motion.text,
-        "bones": motion.bones,
+        "bones": getattr(motion, "bones", hybrid_mamomask._BONES_22),
     }
 
 
@@ -127,17 +119,15 @@ def _write_car_fbx(motion, output_path: Path) -> None:
     )
 
 
-def _write_hybrid_fbx(motion, model, output_path: Path) -> None:
+def _write_hybrid_fbx(motion, output_path: Path) -> None:
     if not hybrid_mamomask._LOCAL_FBX_LIB.exists() or not hybrid_mamomask._LOCAL_TEMPLATE_FBX.exists():
         raise RuntimeError("HybridMaMoMask FBX export assets were not found in link-comfy-nodes.")
-    if model is None:
-        raise RuntimeError("Connect a HybridMaMoMask Loader to the model input first.")
 
     exporter = hybrid_mamomask._load_module_from_path(
         "text_to_motion_hybrid_mamomask_fbx_export", hybrid_mamomask._LOCAL_FBX_LIB
     )
     rot_matrices, _root_trans = hybrid_mamomask._get_rot_matrices_from_motion(
-        motion.motion_263_denorm, model.repo_root
+        motion.motion_263_denorm, hybrid_mamomask.MODELS_DIR
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ok = exporter.write_fbx_from_positions(
@@ -192,7 +182,7 @@ def _export_bytes(token: str, tz_offset: float | None = None):
         if data.backend == "Kimodo":
             _write_kimodo_fbx(data.motion, output_path)
         elif data.backend == "HybridMaMoMask":
-            _write_hybrid_fbx(data.motion, data.model, output_path)
+            _write_hybrid_fbx(data.motion, output_path)
         elif data.backend == "CAR-T2M":
             _write_car_fbx(data.motion, output_path)
         else:
@@ -203,7 +193,7 @@ def _export_bytes(token: str, tz_offset: float | None = None):
 
 
 class TextToMotionT2M:
-    """Experimental merged T2M generator, preview, and on-demand FBX export."""
+    """Merged T2M generator, preview, and on-demand FBX export."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -215,16 +205,14 @@ class TextToMotionT2M:
                 "filename_prefix": ("STRING", {"default": "motion"}),
             },
             "optional": {
-                # HybridMaMoMask's existing Generate node requires its Loader output.
-                "model": ("HYBRID_MAMOMASK_MODEL",),
-
-                # Kimodo Generate controls.
+                # Kimodo controls.
                 "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5}),
-                "path_shape": (KimodoGenerate.INPUT_TYPES()["required"]["path_shape"]),
+                "path_shape": (kimodo_nodes.PATH_SHAPES, {"default": "none",
+                                "tooltip": "Optional root path on the ground. none = model decides."}),
                 "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1}),
                 "text_guidance": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 6.0, "step": 0.1}),
 
-                # HybridMaMoMask Generate controls.
+                # HybridMaMoMask controls.
                 "duration_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 9.8, "step": 0.2,
                                                    "tooltip": "0 uses HybridMaMoMask's length estimator."}),
                 "timesteps": ("INT", {"default": 18, "min": 1, "max": 64}),
@@ -234,7 +222,7 @@ class TextToMotionT2M:
                 "topk_filter_thres": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "gsample": ("BOOLEAN", {"default": False}),
 
-                # CAR-T2M Generate controls.
+                # CAR-T2M controls.
                 "car_path_shape": (["static", "straight", "left", "right", "s_curve", "zigzag"],
                                     {"default": "straight"}),
                 "car_path_length": ("FLOAT", {"default": 6.0, "min": 1.0, "max": 12.0, "step": 0.5}),
@@ -244,7 +232,7 @@ class TextToMotionT2M:
 
     RETURN_TYPES = ()
     FUNCTION = "generate"
-    CATEGORY = "Motion/T2M/Experimental"
+    CATEGORY = "Motion/T2M"
     OUTPUT_NODE = True
 
     def generate(
@@ -253,7 +241,6 @@ class TextToMotionT2M:
         text,
         seed,
         filename_prefix,
-        model=None,
         duration=5.0,
         path_shape="none",
         path_length=3.0,
@@ -271,26 +258,23 @@ class TextToMotionT2M:
     ):
         model_type = str(model_type)
         if model_type == "Kimodo":
-            motion = KimodoGenerate().generate(
+            motion = kimodo_nodes.generate_motion(
                 text, duration, path_shape, path_length, seed, text_guidance
-            )[0]
+            )
             data = TextToMotionData(model_type, motion)
         elif model_type == "HybridMaMoMask":
-            if model is None:
-                raise RuntimeError("Connect a HybridMaMoMask Loader to the model input first.")
-            motion = HybridMaMoMaskGenerate().generate(
-                model,
+            motion = hybrid_mamomask.generate_motion(
                 text,
                 seed,
-                duration_seconds,
-                timesteps,
-                cond_scale,
-                res_cond_scale,
-                temperature,
-                topk_filter_thres,
-                gsample,
-            )[0]
-            data = TextToMotionData(model_type, motion, model)
+                duration_seconds=duration_seconds,
+                timesteps=timesteps,
+                cond_scale=cond_scale,
+                res_cond_scale=res_cond_scale,
+                temperature=temperature,
+                topk_filter_thres=topk_filter_thres,
+                gsample=gsample,
+            )
+            data = TextToMotionData(model_type, motion)
         elif model_type == "CAR-T2M":
             car_module = _load_car_module()
             motion = car_module.CART2MTestGenerate().generate(

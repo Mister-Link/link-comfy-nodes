@@ -433,20 +433,68 @@ if (window.parent) window.parent.postMessage({ type: 'VIEWER_READY' }, '*');
 </html>`;
 
 const NODE_CONFIG = {
-  "HybridMaMoMask Generate": {
-    extensionName: "hybrid_mamomask.generate",
-    textWidgets: { text: "Motion description" },
-  },
-  "HybridMaMoMask Export FBX": {
-    extensionName: "hybrid_mamomask.exportfbx",
-  },
-  "HybridMaMoMask Preview Animation (3D)": {
-    extensionName: "hybrid_mamomask.previewanimation",
-    widgetType: "MS_MOTION_PREVIEW",
+  "Text to Motion (T2M)": {
+    extensionName: "text_to_motion.t2m",
+    widgetType: "TEXT_TO_MOTION_PREVIEW",
+    saveEndpoint: "/text_to_motion/export_fbx",
+    minPreviewHeight: 320,
+    previewHeight: 512,
+    defaultSize: [512, 820],
+    fitInitialSize: true,
+    pinPreviewToEnd: true,
   },
 };
 
-function wireTextWidgets(nodeType, labels) {
+const T2M_WIDGETS = {
+  Kimodo: ["duration", "path_shape", "path_length", "text_guidance"],
+  HybridMaMoMask: ["duration_seconds", "timesteps", "cond_scale", "res_cond_scale",
+                   "temperature", "topk_filter_thres", "gsample"],
+  "CAR-T2M": ["car_path_shape", "car_path_length", "path_amplitude", "temperature"],
+};
+
+function setT2MWidgetVisible(node, name, visible) {
+  const widget = node.widgets?.find(item => item.name === name);
+  const input = node.inputs?.find(item => item.name === name);
+  if (input) input.hidden = !visible;
+  // The frontend leaves hidden widgets out of the node layout, so computeSize
+  // must stay untouched or re-shown rows can keep a collapsed height.
+  if (widget) widget.hidden = !visible;
+}
+
+function wireT2MControls(nodeType) {
+  const onNodeCreated = nodeType.prototype.onNodeCreated;
+  nodeType.prototype.onNodeCreated = function() {
+    const result = onNodeCreated?.apply(this, arguments);
+    const modelWidget = this.widgets?.find(widget => widget.name === "model_type");
+    const update = () => {
+      const active = new Set(T2M_WIDGETS[modelWidget?.value] || []);
+      const names = new Set(Object.values(T2M_WIDGETS).flat());
+      for (const name of names) {
+        setT2MWidgetVisible(this, name, active.has(name));
+      }
+      this.setSize([this.size[0], this.computeSize()[1]]);
+      this.setDirtyCanvas(true, true);
+    };
+    if (modelWidget) {
+      const callback = modelWidget.callback;
+      modelWidget.callback = (...args) => {
+        const value = callback?.apply(modelWidget, args);
+        update();
+        return value;
+      };
+    }
+    requestAnimationFrame(update);
+    const onConfigure = this.onConfigure;
+    this.onConfigure = function() {
+      const value = onConfigure?.apply(this, arguments);
+      requestAnimationFrame(update);
+      return value;
+    };
+    return result;
+  };
+}
+
+function wireTextWidgets(nodeType, labels, { keepSize = false } = {}) {
   const onNodeCreated = nodeType.prototype.onNodeCreated;
   nodeType.prototype.onNodeCreated = function() {
     const r = onNodeCreated?.apply(this, arguments);
@@ -457,7 +505,11 @@ function wireTextWidgets(nodeType, labels) {
         widget.computeSize = width => [width, 58];
         if (widget.inputEl) widget.inputEl.placeholder = placeholder;
       }
-      this.setSize(this.computeSize());
+      const min = this.computeSize();
+      // keepSize: only grow, so a size restored from a saved workflow survives.
+      this.setSize(keepSize
+        ? [Math.max(this.size[0], min[0]), Math.max(this.size[1], min[1])]
+        : min);
       this.setDirtyCanvas(true, true);
     };
     requestAnimationFrame(applyHeights);
@@ -465,36 +517,7 @@ function wireTextWidgets(nodeType, labels) {
   };
 }
 
-function wireExportButton(node) {
-  const btn = node.addWidget("button", "No File", null, () => {
-    if (!node._fbxDownloadUrl) return;
-    const a = document.createElement("a");
-    a.href = api.apiURL(node._fbxDownloadUrl);
-    a.download = node._fbxFilename || "motion.fbx";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  });
-  btn.serialize = false;
-  btn.disabled = true;
-  node._fbxDownloadButton = btn;
-
-  const onExecuted = node.onExecuted;
-  node.onExecuted = function(message) {
-    onExecuted?.apply(this, arguments);
-    const text = message?.text?.[0];
-    if (!text) return;
-    const urlMatch = text.match(/href="([^"]+)"/);
-    const nameMatch = text.match(/Download:\s*([^<]+)/);
-    if (!urlMatch) return;
-    node._fbxDownloadUrl = urlMatch[1];
-    node._fbxFilename = nameMatch ? nameMatch[1].trim() : "motion.fbx";
-    btn.label = `\u{1F4BE} ${node._fbxFilename}`;
-    btn.disabled = false;
-  };
-}
-
-function wirePreviewNode(nodeType, widgetType = "MS_MOTION_PREVIEW") {
+function wirePreviewNode(nodeType, widgetType, options = {}) {
   const onNodeCreated = nodeType.prototype.onNodeCreated;
   nodeType.prototype.onNodeCreated = function() {
     const r = onNodeCreated?.apply(this, arguments);
@@ -507,9 +530,15 @@ function wirePreviewNode(nodeType, widgetType = "MS_MOTION_PREVIEW") {
 
     const widget = this.addDOMWidget("preview", widgetType, iframe, {
       getValue() { return ""; },
-      setValue() {}
+      setValue() {},
+      ...(options.minPreviewHeight && { getMinHeight: () => options.minPreviewHeight }),
+      ...(options.previewHeight && { getHeight: () => options.previewHeight }),
     });
-    widget.computeSize = w => [w || 512, (w || 512) * 1.05];
+    // A widget with computeSize gets a fixed height; without it, the preview
+    // fills the node's spare height and is independent of the node's width.
+    if (!options.minPreviewHeight) {
+      widget.computeSize = w => [w || 512, (w || 512) * 1.05];
+    }
     widget.element = iframe;
     this.motionViewerIframe = iframe;
     this.motionViewerReady = false;
@@ -533,9 +562,77 @@ function wirePreviewNode(nodeType, widgetType = "MS_MOTION_PREVIEW") {
 
     this.setSize([512, 570]);
 
+    let saveButton = null;
+    if (options.saveEndpoint) {
+      saveButton = this.addWidget("button", "💾 Save FBX", null, async () => {
+        const token = this._t2mExportToken;
+        if (!token) return;
+        saveButton.label = "⏳ Exporting FBX…";
+        saveButton.disabled = true;
+        try {
+          const response = await fetch(api.apiURL(options.saveEndpoint), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token, tz_offset: new Date().getTimezoneOffset() }),
+          });
+          if (!response.ok) {
+            let detail = `Export failed (${response.status})`;
+            try { detail = (await response.json()).error || detail; } catch {}
+            throw new Error(detail);
+          }
+          const blob = await response.blob();
+          const disposition = response.headers.get("Content-Disposition") || "";
+          const match = disposition.match(/filename="?([^";]+)"?/i);
+          const filename = match ? match[1] : "motion.fbx";
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (error) {
+          console.error("[Text to Motion] FBX download failed:", error);
+          alert(error.message || "FBX download failed");
+        } finally {
+          saveButton.label = "💾 Save FBX";
+          saveButton.disabled = !this._t2mExportToken;
+        }
+      });
+      saveButton.serialize = false;
+      saveButton.disabled = true;
+      this.setSize(options.defaultSize || [512, 600]);
+    }
+    if (options.fitInitialSize) {
+      requestAnimationFrame(() => {
+        this.setSize([this.size[0], this.computeSize()[1]]);
+        this.setDirtyCanvas(true, true);
+      });
+    }
+    if (options.pinPreviewToEnd) {
+      const settleWidgetOrder = () => {
+        const pinned = [widget, saveButton].filter(Boolean);
+        for (const item of pinned) {
+          const index = this.widgets.indexOf(item);
+          if (index >= 0) this.widgets.splice(index, 1);
+        }
+        this.widgets.push(...pinned);
+        this.setSize([this.size[0], this.computeSize()[1]]);
+        this.setDirtyCanvas(true, true);
+      };
+      // ComfyUI's execution-control widget is added by a later nodeCreated
+      // extension, so wait until that hook has finished before pinning ours.
+      requestAnimationFrame(() => requestAnimationFrame(settleWidgetOrder));
+    }
+
     const onExecuted = this.onExecuted;
     this.onExecuted = function(message) {
       onExecuted?.apply(this, arguments);
+      if (saveButton) {
+        this._t2mExportToken = message?.t2m_export_token?.[0] || null;
+        saveButton.disabled = !this._t2mExportToken;
+      }
       if (!message?.motion_data?.[0]) return;
       try {
         const motionData = JSON.parse(message.motion_data[0]);
@@ -555,7 +652,7 @@ function wirePreviewNode(nodeType, widgetType = "MS_MOTION_PREVIEW") {
           }, 2000);
         }
       } catch (e) {
-        console.error("[HybridMaMoMask] Failed to parse motion data:", e);
+        console.error("[Text to Motion] Failed to parse motion data:", e);
       }
     };
 
@@ -564,25 +661,12 @@ function wirePreviewNode(nodeType, widgetType = "MS_MOTION_PREVIEW") {
 }
 
 app.registerExtension({
-  name: NODE_CONFIG["HybridMaMoMask Generate"].extensionName,
+  name: NODE_CONFIG["Text to Motion (T2M)"].extensionName,
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== "HybridMaMoMask Generate") return;
-    wireTextWidgets(nodeType, NODE_CONFIG["HybridMaMoMask Generate"].textWidgets);
-  }
-});
-
-app.registerExtension({
-  name: NODE_CONFIG["HybridMaMoMask Export FBX"].extensionName,
-  async nodeCreated(node) {
-    if (node.comfyClass !== "HybridMaMoMask Export FBX") return;
-    wireExportButton(node);
-  }
-});
-
-app.registerExtension({
-  name: NODE_CONFIG["HybridMaMoMask Preview Animation (3D)"].extensionName,
-  async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== "HybridMaMoMask Preview Animation (3D)") return;
-    wirePreviewNode(nodeType, NODE_CONFIG["HybridMaMoMask Preview Animation (3D)"].widgetType);
+    if (nodeData.name !== "Text to Motion (T2M)") return;
+    const config = NODE_CONFIG["Text to Motion (T2M)"];
+    wireTextWidgets(nodeType, { text: "Motion description" }, { keepSize: true });
+    wireT2MControls(nodeType);
+    wirePreviewNode(nodeType, config.widgetType, config);
   }
 });
