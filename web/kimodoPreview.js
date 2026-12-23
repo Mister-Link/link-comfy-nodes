@@ -474,12 +474,9 @@ function setT2MWidgetVisible(node, name, visible) {
   const widget = node.widgets?.find(item => item.name === name);
   const input = node.inputs?.find(item => item.name === name);
   if (input) input.hidden = !visible;
-  if (!widget) return;
-  if (widget._t2mOriginalComputeSize === undefined) {
-    widget._t2mOriginalComputeSize = widget.computeSize;
-  }
-  widget.hidden = !visible;
-  widget.computeSize = visible ? widget._t2mOriginalComputeSize : () => [0, -4];
+  // The frontend leaves hidden widgets out of the node layout, so computeSize
+  // must stay untouched or re-shown rows can keep a collapsed height.
+  if (widget) widget.hidden = !visible;
 }
 
 function wireT2MControls(nodeType) {
