@@ -448,6 +448,7 @@ const NODE_CONFIG = {
     extensionName: "kimodo.t2m",
     widgetType: "KIMODO_T2M_PREVIEW",
     saveEndpoint: "/kimodo_t2m/export_fbx",
+    fixedPreviewHeight: 512,
   },
 };
 
@@ -514,7 +515,7 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
       getValue() { return ""; },
       setValue() {}
     });
-    widget.computeSize = w => [w || 512, (w || 512) * 1.05];
+    widget.computeSize = w => [w || 512, options.fixedPreviewHeight || (w || 512) * 1.05];
     widget.element = iframe;
     this.motionViewerIframe = iframe;
     this.motionViewerReady = false;
