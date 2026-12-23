@@ -444,6 +444,11 @@ const NODE_CONFIG = {
     extensionName: "kimodo.previewanimation",
     widgetType: "KIMODO_MOTION_PREVIEW",
   },
+  "Kimodo T2M": {
+    extensionName: "kimodo.t2m",
+    widgetType: "KIMODO_T2M_PREVIEW",
+    saveEndpoint: "/kimodo_t2m/export_fbx",
+  },
 };
 
 function wireTextWidgets(nodeType, labels) {
@@ -494,7 +499,7 @@ function wireExportButton(node) {
   };
 }
 
-function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW") {
+function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options = {}) {
   const onNodeCreated = nodeType.prototype.onNodeCreated;
   nodeType.prototype.onNodeCreated = function() {
     const r = onNodeCreated?.apply(this, arguments);
@@ -533,9 +538,56 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW") {
 
     this.setSize([512, 570]);
 
+    let saveButton = null;
+    if (options.saveEndpoint) {
+      saveButton = this.addWidget("button", "💾 Save FBX", null, async () => {
+        const token = this._t2mExportToken;
+        if (!token) return;
+        saveButton.label = "⏳ Exporting FBX…";
+        saveButton.disabled = true;
+        try {
+          const response = await fetch(api.apiURL(options.saveEndpoint), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (!response.ok) {
+            let detail = `Export failed (${response.status})`;
+            try { detail = (await response.json()).error || detail; } catch {}
+            throw new Error(detail);
+          }
+          const blob = await response.blob();
+          const disposition = response.headers.get("Content-Disposition") || "";
+          const match = disposition.match(/filename="?([^";]+)"?/i);
+          const filename = match ? match[1] : "kimodo_motion.fbx";
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (error) {
+          console.error("[Kimodo T2M] FBX download failed:", error);
+          alert(error.message || "FBX download failed");
+        } finally {
+          saveButton.label = "💾 Save FBX";
+          saveButton.disabled = !this._t2mExportToken;
+        }
+      });
+      saveButton.serialize = false;
+      saveButton.disabled = true;
+      this.setSize([512, 600]);
+    }
+
     const onExecuted = this.onExecuted;
     this.onExecuted = function(message) {
       onExecuted?.apply(this, arguments);
+      if (saveButton) {
+        this._t2mExportToken = message?.t2m_export_token?.[0] || null;
+        saveButton.disabled = !this._t2mExportToken;
+      }
       if (!message?.motion_data?.[0]) return;
       try {
         const motionData = JSON.parse(message.motion_data[0]);
@@ -584,5 +636,18 @@ app.registerExtension({
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "Kimodo Preview Animation (3D)") return;
     wirePreviewNode(nodeType, NODE_CONFIG["Kimodo Preview Animation (3D)"].widgetType);
+  }
+});
+
+app.registerExtension({
+  name: NODE_CONFIG["Kimodo T2M"].extensionName,
+  async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData.name !== "Kimodo T2M") return;
+    wireTextWidgets(nodeType, { text: "Motion description" });
+    wirePreviewNode(
+      nodeType,
+      NODE_CONFIG["Kimodo T2M"].widgetType,
+      { saveEndpoint: NODE_CONFIG["Kimodo T2M"].saveEndpoint },
+    );
   }
 });

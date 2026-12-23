@@ -36,6 +36,7 @@ from .motion import (
     KimodoExportFBX,
     KimodoGenerate,
     KimodoPreviewAnimation,
+    KimodoT2M,
 )
 from .pixel_art.node import ConvertToPixelArt
 from .pixel_art.studio import PixelArtStudioNode
@@ -85,6 +86,7 @@ __all__ = [
     "KimodoGenerate",
     "KimodoPreviewAnimation",
     "KimodoExportFBX",
+    "KimodoT2M",
     "AutoCropperNode",
     "BatchImageSave",
     "ColorParserNode",

@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import asyncio
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,13 @@ try:
     import folder_paths
 except ImportError:  # pragma: no cover - outside ComfyUI
     folder_paths = None
+
+try:
+    from aiohttp import web
+    from server import PromptServer
+except ImportError:  # pragma: no cover - outside ComfyUI
+    web = None
+    PromptServer = None
 
 ROOT = Path(__file__).resolve().parent
 MODEL_NAME = "Kimodo-SOMA-RP-v1.2"
@@ -202,6 +211,89 @@ def _safe_stem(text: str) -> str:
     return (stem or "motion")[:48]
 
 
+def _fbx_filename(prefix: str, seed: int) -> str:
+    return (f"{_safe_stem(prefix)}_{int(seed)}_"
+            f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.fbx")
+
+
+def _write_fbx(motion: KimodoMotionData, output_path: Path) -> None:
+    """Write one FBX through the isolated SDK worker."""
+    rot_matrices = motion.global_rot_mats[:, SOMA30_FOR_SMPL22]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # FBX SDK can segfault at interpreter shutdown: run it in a short-lived process.
+    with tempfile.TemporaryDirectory(prefix="kimodo_fbx_") as work_dir:
+        motion_path = Path(work_dir) / "motion.npz"
+        np.savez(
+            motion_path,
+            rotations=np.asarray(rot_matrices, dtype=np.float32),
+            translations=np.asarray(motion.root_positions, dtype=np.float32),
+            fps=np.asarray([float(motion.fps)], dtype=np.float32),
+        )
+        worker = subprocess.run(
+            [sys.executable, str(ROOT / "kimodo_fbx_worker.py"), str(motion_path), str(output_path)],
+            capture_output=True, text=True, timeout=180,
+        )
+
+    if worker.stdout:
+        print(worker.stdout.rstrip(), flush=True)
+    if worker.stderr:
+        print(worker.stderr.rstrip(), file=sys.stderr, flush=True)
+    if worker.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
+        raise RuntimeError(f"FBX export failed: {output_path}")
+
+
+_T2M_EXPORTS = {}
+_T2M_EXPORTS_LOCK = threading.Lock()
+_T2M_EXPORT_TTL = 60 * 60
+
+
+def _remember_t2m_motion(motion: KimodoMotionData, filename_prefix: str) -> str:
+    token = uuid.uuid4().hex
+    now = time.time()
+    with _T2M_EXPORTS_LOCK:
+        stale = [key for key, (created, _, _) in _T2M_EXPORTS.items()
+                 if now - created > _T2M_EXPORT_TTL]
+        for key in stale:
+            _T2M_EXPORTS.pop(key, None)
+        _T2M_EXPORTS[token] = (now, motion, filename_prefix)
+    return token
+
+
+def _get_t2m_motion(token: str):
+    with _T2M_EXPORTS_LOCK:
+        entry = _T2M_EXPORTS.get(token)
+    if not entry or time.time() - entry[0] > _T2M_EXPORT_TTL:
+        return None
+    return entry[1], entry[2]
+
+
+def _export_t2m_bytes(token: str):
+    entry = _get_t2m_motion(token)
+    if entry is None:
+        raise KeyError("This Kimodo T2M result has expired. Run the node again.")
+    motion, filename_prefix = entry
+    filename = _fbx_filename(filename_prefix, motion.seed)
+    temp_dir = Path(tempfile.mkdtemp(prefix="kimodo_t2m_download_"))
+    output_path = temp_dir / filename
+    try:
+        _write_fbx(motion, output_path)
+        return filename, output_path.read_bytes()
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _motion_preview_json(motion: KimodoMotionData) -> dict:
+    return {
+        "xyz": np.round(motion.xyz, 4).reshape(-1).tolist(),
+        "num_frames": int(motion.xyz.shape[0]),
+        "num_joints": int(motion.xyz.shape[1]),
+        "fps": float(motion.fps),
+        "text": motion.text,
+        "bones": motion.bones,
+    }
+
+
 class KimodoGenerate:
     @classmethod
     def INPUT_TYPES(cls):
@@ -279,14 +371,7 @@ class KimodoPreviewAnimation:
     OUTPUT_NODE = True
 
     def preview(self, motion: KimodoMotionData):
-        motion_json = {
-            "xyz": np.round(motion.xyz, 4).reshape(-1).tolist(),
-            "num_frames": int(motion.xyz.shape[0]),
-            "num_joints": int(motion.xyz.shape[1]),
-            "fps": float(motion.fps),
-            "text": motion.text,
-            "bones": motion.bones,
-        }
+        motion_json = _motion_preview_json(motion)
         return {"ui": {"motion_data": [json.dumps(motion_json)]}, "result": ()}
 
 
@@ -307,33 +392,11 @@ class KimodoExportFBX:
     OUTPUT_NODE = True
 
     def export(self, motion: KimodoMotionData, filename_prefix: str):
-        rot_matrices = motion.global_rot_mats[:, SOMA30_FOR_SMPL22]
         out_root = Path(folder_paths.get_output_directory()) if folder_paths else ROOT / "output"
         output_dir = out_root / "kimodo"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        filename = (f"{_safe_stem(filename_prefix)}_{int(motion.seed)}_"
-                    f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.fbx")
+        filename = _fbx_filename(filename_prefix, motion.seed)
         output_path = output_dir / filename
-
-        # FBX SDK can segfault at interpreter shutdown: run it in a short-lived process.
-        with tempfile.TemporaryDirectory(prefix="kimodo_fbx_") as work_dir:
-            motion_path = Path(work_dir) / "motion.npz"
-            np.savez(
-                motion_path,
-                rotations=np.asarray(rot_matrices, dtype=np.float32),
-                translations=np.asarray(motion.root_positions, dtype=np.float32),
-                fps=np.asarray([float(motion.fps)], dtype=np.float32),
-            )
-            worker = subprocess.run(
-                [sys.executable, str(ROOT / "kimodo_fbx_worker.py"), str(motion_path), str(output_path)],
-                capture_output=True, text=True, timeout=180,
-            )
-        if worker.stdout:
-            print(worker.stdout.rstrip(), flush=True)
-        if worker.stderr:
-            print(worker.stderr.rstrip(), file=sys.stderr, flush=True)
-        if worker.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
-            raise RuntimeError(f"FBX export failed: {output_path}")
+        _write_fbx(motion, output_path)
         relative = output_path.relative_to(out_root)
         href = f"/view?filename={relative.name}&subfolder={relative.parent.as_posix()}&type=output"
         print(f"[Kimodo] Wrote FBX {output_path}", flush=True)
@@ -341,3 +404,64 @@ class KimodoExportFBX:
             "ui": {"text": [f'<a href="{href}" download="{filename}">Download: {filename}</a>']},
             "result": (str(output_path),),
         }
+
+
+class KimodoT2M:
+    """Experimental all-in-one Kimodo text-to-motion node."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
+                "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5,
+                                         "tooltip": "Seconds (30 fps)."}),
+                "path_shape": (PATH_SHAPES, {"default": "none",
+                                              "tooltip": "Optional root path on the ground. none = model decides."}),
+                "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1,
+                                            "tooltip": "Metres travelled along the path."}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF}),
+                "text_guidance": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 6.0, "step": 0.1,
+                                              "tooltip": "How hard it pushes toward the prompt."}),
+                "filename_prefix": ("STRING", {"default": "kimodo_motion"}),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "generate"
+    CATEGORY = "Motion/Kimodo/Experimental"
+    OUTPUT_NODE = True
+
+    def generate(self, text, duration, path_shape, path_length, seed, text_guidance, filename_prefix):
+        motion = KimodoGenerate().generate(
+            text, duration, path_shape, path_length, seed, text_guidance
+        )[0]
+        token = _remember_t2m_motion(motion, filename_prefix)
+        return {
+            "ui": {
+                "motion_data": [json.dumps(_motion_preview_json(motion))],
+                "t2m_export_token": [token],
+            },
+            "result": (),
+        }
+
+
+if PromptServer is not None and web is not None:
+    @PromptServer.instance.routes.post("/kimodo_t2m/export_fbx")
+    async def kimodo_t2m_export_fbx(request):
+        try:
+            body = await request.json()
+            token = str(body.get("token", ""))
+            if not token:
+                return web.json_response({"error": "Missing Kimodo T2M export token."}, status=400)
+            filename, data = await asyncio.to_thread(_export_t2m_bytes, token)
+            return web.Response(
+                body=data,
+                content_type="application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            print(f"[Kimodo T2M] On-demand FBX export failed: {exc}", file=sys.stderr, flush=True)
+            return web.json_response({"error": str(exc)}, status=500)

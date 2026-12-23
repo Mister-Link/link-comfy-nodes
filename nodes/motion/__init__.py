@@ -4,7 +4,7 @@ from .hybrid_mamomask import (
     HybridMaMoMaskLoader,
     HybridMaMoMaskPreviewAnimation,
 )
-from .kimodo_nodes import KimodoExportFBX, KimodoGenerate, KimodoPreviewAnimation
+from .kimodo_nodes import KimodoExportFBX, KimodoGenerate, KimodoPreviewAnimation, KimodoT2M
 
 __all__ = [
     "HybridMaMoMaskLoader",
@@ -14,4 +14,5 @@ __all__ = [
     "KimodoGenerate",
     "KimodoPreviewAnimation",
     "KimodoExportFBX",
+    "KimodoT2M",
 ]
