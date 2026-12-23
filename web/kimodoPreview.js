@@ -467,7 +467,10 @@ const T2M_WIDGETS = {
   "CAR-T2M": ["car_path_shape", "car_path_length", "path_amplitude", "temperature"],
 };
 
-function setT2MWidgetVisible(widget, visible) {
+function setT2MWidgetVisible(node, name, visible) {
+  const widget = node.widgets?.find(item => item.name === name);
+  const input = node.inputs?.find(item => item.name === name);
+  if (input) input.hidden = !visible;
   if (!widget) return;
   if (widget._t2mOriginalComputeSize === undefined) {
     widget._t2mOriginalComputeSize = widget.computeSize;
@@ -485,7 +488,7 @@ function wireT2MControls(nodeType) {
       const active = new Set(T2M_WIDGETS[modelWidget?.value] || []);
       const names = new Set(Object.values(T2M_WIDGETS).flat());
       for (const name of names) {
-        setT2MWidgetVisible(this.widgets?.find(widget => widget.name === name), active.has(name));
+        setT2MWidgetVisible(this, name, active.has(name));
       }
       this.setSize([this.size[0], Math.max(this.size[1], this.computeSize()[1])]);
       this.setDirtyCanvas(true, true);
