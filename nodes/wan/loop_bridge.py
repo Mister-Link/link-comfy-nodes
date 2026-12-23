@@ -23,25 +23,60 @@ def _as_image_batch(frames: torch.Tensor, name: str = "frames") -> torch.Tensor:
     return frames
 
 
+def _fit_context(insert_frames: int, context_frames: int, available: int) -> tuple[int, int]:
+    """Return (before, after) context counts that make the segment 1 + 4n long.
+
+    WAN's VAE packs frames as [1] + groups of 4, and a generated frame that
+    shares a group with context frames tends to come out as a copy of them. So
+    prefer before % 4 == 1, which starts the generated frames on a new group
+    (they also end on one when insert_frames is a multiple of 4). Context grows
+    when enough source frames are left, and otherwise takes the closest fit.
+    """
+    wanted = min(context_frames, available)
+    want_before, want_after = (wanted + 1) // 2, wanted // 2
+
+    before = want_before + (1 - want_before) % 4
+    after = want_after + (1 - before - insert_frames - want_after) % 4
+    if before + after <= available:
+        return before, after
+
+    choices = [
+        (b, a)
+        for b in range(max(1, want_before - 6), want_before + 7)
+        for a in range(max(1, want_after - 6), want_after + 7)
+        if b + a <= available and (b + insert_frames + a) % 4 == 1
+    ]
+    if not choices:
+        raise ValueError(
+            f"Only {available} source frames are left after skipping, which cannot give "
+            f"insert_frames={insert_frames} a WAN-valid length (1 + 4n) with context on both "
+            "sides. Skip fewer frames (5 left is always enough) or change insert_frames."
+        )
+    return min(
+        choices,
+        key=lambda c: (
+            c[0] % 4 != 1,
+            abs(c[0] - want_before) + abs(c[1] - want_after),
+            -(c[0] + c[1]),
+        ),
+    )
+
+
 class WANLoopBridge:
     """Replace a circular seam with an explicit generated frame window."""
 
     CATEGORY = "conditioning/video_models"
-    RETURN_TYPES = ("IMAGE", "MASK", "INT", "STRING", "INT", "IMAGE")
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "IMAGE")
     RETURN_NAMES = (
         "frames",
         "mask",
-        "frame_count",
         "metadata",
-        "context_frames",
         "raw_frames",
     )
     OUTPUT_TOOLTIPS = (
         "Context before the seam, masked replacement frames, and context after the seam.",
-        "White only for frames that will be inserted into the final animation; sampler padding is black.",
-        "Final full-animation frame count after skipping seam frames and inserting the requested frames.",
+        "White only for frames that will be inserted into the final animation; context frames are black.",
         "Metadata for WAN Unloop Bridge to remove the seam window and insert only generated frames.",
-        "Actual WAN-valid frame count of the sampling segment.",
         "Untouched original animation batch for WAN Unloop Bridge.",
     )
     FUNCTION = "create"
@@ -86,13 +121,14 @@ class WANLoopBridge:
                     "INT",
                     {
                         "default": 4,
-                        "min": 4,
+                        "min": 1,
                         "max": 9996,
-                        "step": 4,
+                        "step": 1,
                         "tooltip": (
-                            "Number of generated frames inserted into the skipped seam (multiples of 4). "
-                            "WAN generates in 4-frame groups; a group shared with context frames makes "
-                            "the generated frames copy the frames around the seam."
+                            "Number of generated frames inserted into the skipped seam (any value above 0). "
+                            "This count is always exact; context frames are adjusted to reach a WAN length. "
+                            "Multiples of 4 work best: with other values the last few generated frames "
+                            "share a WAN frame group with context and may come out close to it."
                         ),
                     },
                 ),
@@ -104,8 +140,9 @@ class WANLoopBridge:
                         "max": 9998,
                         "step": 1,
                         "tooltip": (
-                            "Total source guide frames outside the replacement window; "
-                            "odd values give the extra frame to the before side."
+                            "Approximate number of source guide frames around the replacement window. "
+                            "Up to 6 more are added so the frames output is a WAN length (1 + 4n), or "
+                            "fewer are used if the source runs out."
                         ),
                     },
                 ),
@@ -131,12 +168,8 @@ class WANLoopBridge:
             raise ValueError("skip_end_frames must be non-negative.")
         if skip_begin_frames < 0:
             raise ValueError("skip_begin_frames must be non-negative.")
-        if insert_frames < 4 or insert_frames % 4 != 0:
-            raise ValueError(
-                f"insert_frames must be a multiple of 4 (4, 8, 12, ...); received {insert_frames}. "
-                "WAN generates in 4-frame groups, so other counts make the bridge frames copy "
-                "their neighbours."
-            )
+        if insert_frames < 1:
+            raise ValueError(f"insert_frames must be above 0; received {insert_frames}.")
         if context_frames < 2:
             raise ValueError(
                 "context_frames must be at least 2 so the bridge has source context "
@@ -150,12 +183,9 @@ class WANLoopBridge:
             )
 
         source_frame_count = frame_count - skipped_frame_count
-        if context_frames > source_frame_count:
-            raise ValueError(
-                f"context_frames={context_frames} is too large after skipping "
-                f"{skipped_frame_count} seam frames; only {source_frame_count} "
-                "source frames remain."
-            )
+        context_before_frames, context_after_frames = _fit_context(
+            insert_frames, context_frames, source_frame_count
+        )
 
         # Keep the requested insertion count exact. WAN validity applies to the
         # sampled bridge segment, not necessarily to the restored final batch.
@@ -165,8 +195,6 @@ class WANLoopBridge:
         keep_begin = skip_begin_frames
         keep_end = frame_count - skip_end_frames
 
-        context_before_frames = (context_frames + 1) // 2
-        context_after_frames = context_frames // 2
         before_context = frames[
             keep_end - context_before_frames : keep_end
         ]
@@ -183,84 +211,13 @@ class WANLoopBridge:
             device=frames.device,
         )
 
-        base_segment_count = (
-            context_before_frames
-            + insert_frames
-            + context_after_frames
+        segment_frames = torch.cat((before_context, blank_frames, after_context), dim=0)
+        segment_mask = torch.zeros(
+            (int(segment_frames.shape[0]), height, width),
+            dtype=torch.float32,
+            device=frames.device,
         )
-        # WAN's VAE packs frames as [1] + groups of 4. A generated frame that
-        # shares a group with fixed context frames gets pinned to them (it
-        # comes out as a near-copy of the neighbouring context frame). Pad the
-        # front so the generated window starts on a group boundary; since
-        # insert_frames is a multiple of 4 it then also ends on one.
-        padding_before_count = (1 - context_before_frames) % 4
-        padding_after_count = (1 - (padding_before_count + base_segment_count)) % 4
-        segment_padding_count = padding_before_count + padding_after_count
-
-        def _padding_slice(start: int, end: int, count: int, fallback: torch.Tensor):
-            if count < 1:
-                return frames[:0]
-            part = frames[max(start, keep_begin) : min(end, keep_end)]
-            if int(part.shape[0]) >= count:
-                return part[:count]
-            if int(part.shape[0]) == 0:
-                return fallback[:1].expand(count, -1, -1, -1)
-            return torch.cat(
-                (
-                    part,
-                    fallback[:1].expand(count - int(part.shape[0]), -1, -1, -1),
-                ),
-                dim=0,
-            )
-
-        # Keep sampler-only padding unmasked and outside the requested context.
-        padding_before = _padding_slice(
-            keep_end - context_before_frames - padding_before_count,
-            keep_end - context_before_frames,
-            padding_before_count,
-            before_context,
-        )
-        padding_after = _padding_slice(
-            keep_begin + context_after_frames,
-            keep_begin + context_after_frames + padding_after_count,
-            padding_after_count,
-            after_context,
-        )
-
-        segment_frames = torch.cat(
-            (padding_before, before_context, blank_frames, after_context, padding_after),
-            dim=0,
-        )
-        segment_mask = torch.cat(
-            (
-                torch.zeros(
-                    (int(padding_before.shape[0]), height, width),
-                    dtype=torch.float32,
-                    device=frames.device,
-                ),
-                torch.zeros(
-                    (int(before_context.shape[0]), height, width),
-                    dtype=torch.float32,
-                    device=frames.device,
-                ),
-                torch.ones(
-                    (int(blank_frames.shape[0]), height, width),
-                    dtype=torch.float32,
-                    device=frames.device,
-                ),
-                torch.zeros(
-                    (int(after_context.shape[0]), height, width),
-                    dtype=torch.float32,
-                    device=frames.device,
-                ),
-                torch.zeros(
-                    (int(padding_after.shape[0]), height, width),
-                    dtype=torch.float32,
-                    device=frames.device,
-                ),
-            ),
-            dim=0,
-        )
+        segment_mask[context_before_frames : context_before_frames + insert_frames] = 1.0
 
         segment_frame_count = int(segment_frames.shape[0])
         if (segment_frame_count - 1) % 4 != 0:
@@ -274,28 +231,23 @@ class WANLoopBridge:
             "segment_frame_count": segment_frame_count,
             "skip_end_frames": skip_end_frames,
             "skip_begin_frames": skip_begin_frames,
-            "insert_frames_requested": insert_frames,
             "insert_frames": insert_frames,
-            "context_frames": context_frames,
+            "context_frames_requested": context_frames,
+            "context_frames": context_before_frames + context_after_frames,
             "context_before_frames": context_before_frames,
             "context_after_frames": context_after_frames,
-            "padding_before_frames": int(padding_before.shape[0]),
-            "padding_after_frames": int(padding_after.shape[0]),
             "keep_begin": keep_begin,
             "keep_end": keep_end,
             "source_frame_count": source_frame_count,
             "insert_index": source_frame_count,
-            "generated_segment_offset": int(padding_before.shape[0]) + context_before_frames,
-            "segment_padding_count": segment_padding_count,
+            "generated_segment_offset": context_before_frames,
             "output_frame_count_wan_valid": (target_total - 1) % 4 == 0,
         }
 
         return (
             segment_frames,
             segment_mask,
-            target_total,
             json.dumps(metadata, separators=(",", ":")),
-            segment_frame_count,
             frames,
         )
 
