@@ -1,0 +1,217 @@
+"""Experimental: turn a source video + per-frame mask into a SCAIL-2 inpaint latent.
+
+SCAIL-2 has a "this latent frame is already clean" channel that ComfyUI fills from
+the latent's noise_mask. WanSCAILToVideo only uses it for previous_frames; this node
+sets it from an arbitrary mask. Needs a native sampler (KSampler etc.), not
+WanVideoWrapper's, which does not fill that channel.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+
+TEMPORAL_STRIDE = 4
+SPATIAL_STRIDE = 8
+FILL_BLEND = "blend neighbours"
+FILL_SOURCE = "keep source"
+
+
+def _group_mask(mask: torch.Tensor) -> torch.Tensor:
+    """(T, H, W) binary mask -> (T_lat, H/8, W/8); any white pixel marks the latent cell.
+
+    WAN packs frames as [1] + groups of 4, so plain interpolation would misalign.
+    """
+    padded = torch.cat([mask[:1].repeat(TEMPORAL_STRIDE - 1, 1, 1), mask], dim=0)
+    pooled = F.max_pool3d(
+        padded[None, None],
+        kernel_size=(TEMPORAL_STRIDE, SPATIAL_STRIDE, SPATIAL_STRIDE),
+        stride=(TEMPORAL_STRIDE, SPATIAL_STRIDE, SPATIAL_STRIDE),
+    )
+    return pooled[0, 0]
+
+
+def _ungroup_mask(latent_mask: torch.Tensor) -> torch.Tensor:
+    """(T_lat, h, w) -> (T, H, W) mask of the pixels that are really regenerated."""
+    frames = latent_mask.repeat_interleave(TEMPORAL_STRIDE, dim=0)[TEMPORAL_STRIDE - 1 :]
+    return frames.repeat_interleave(SPATIAL_STRIDE, 1).repeat_interleave(SPATIAL_STRIDE, 2)
+
+
+def _blend_blank_frames(frames: torch.Tensor, blank: list[bool]) -> torch.Tensor:
+    """Replace fully masked frames with a crossfade between the nearest kept frames."""
+    kept = [i for i, is_blank in enumerate(blank) if not is_blank]
+    if not kept or len(kept) == len(blank):
+        return frames
+    out = frames.clone()
+    for i, is_blank in enumerate(blank):
+        if not is_blank:
+            continue
+        before = max((k for k in kept if k < i), default=None)
+        after = min((k for k in kept if k > i), default=None)
+        if before is None or after is None:
+            out[i] = frames[after if before is None else before]
+        else:
+            out[i] = torch.lerp(frames[before], frames[after], (i - before) / (after - before))
+    return out
+
+
+class SCAILMaskedLatent:
+    """Lock the black areas of a mask to a source video and let SCAIL-2 regenerate the rest."""
+
+    CATEGORY = "conditioning/video_models"
+    EXPERIMENTAL = True
+    DESCRIPTION = (
+        "Experimental. Place between WanSCAILToVideo's latent output and a native sampler "
+        "(KSampler). White mask areas/frames are regenerated, black ones stay as the source video."
+    )
+    RETURN_TYPES = ("LATENT", "MASK")
+    RETURN_NAMES = ("latent", "actual_mask")
+    OUTPUT_TOOLTIPS = (
+        "Source video latent with the mask attached. Connect to the sampler's latent input.",
+        "What will really be regenerated once the mask is rounded out to WAN's 4-frame groups "
+        "and 8-pixel blocks.",
+    )
+    FUNCTION = "build"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": (
+                    "LATENT",
+                    {"tooltip": "Latent output of WanSCAILToVideo. Sets the size and length."},
+                ),
+                "vae": ("VAE",),
+                "source_video": (
+                    "IMAGE",
+                    {"tooltip": "Video to edit. Use the frames you want kept, not the pose video."},
+                ),
+                "mask": (
+                    "MASK",
+                    {
+                        "tooltip": (
+                            "White = regenerate, black = keep. One mask per source frame, or a "
+                            "single mask for every frame. Use fully white masks to redo whole frames."
+                        )
+                    },
+                ),
+                "grow_mask": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 512,
+                        "step": 1,
+                        "tooltip": "Expand white areas by this many pixels. No effect on whole-frame masks.",
+                    },
+                ),
+                "masked_frames": (
+                    [FILL_BLEND, FILL_SOURCE],
+                    {
+                        "default": FILL_BLEND,
+                        "tooltip": (
+                            "What to put in fully white frames before encoding. WAN's VAE carries "
+                            "earlier frames forward, so blank frames can tint the kept frames after "
+                            "them. Blend neighbours crossfades the kept frames on each side."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "video_frame_offset": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 1000000,
+                        "forceInput": True,
+                        "tooltip": (
+                            "Only for chunked videos: connect the same WanSCAILToVideo's "
+                            "video_frame_offset output so the matching source frames are used."
+                        ),
+                    },
+                ),
+            },
+        }
+
+    def build(
+        self,
+        latent,
+        vae,
+        source_video,
+        mask,
+        grow_mask=0,
+        masked_frames=FILL_BLEND,
+        video_frame_offset=0,
+    ):
+        import comfy.utils
+
+        base = latent["samples"]
+        if base.ndim != 5:
+            raise ValueError("latent must be a video latent from WanSCAILToVideo.")
+        length = (base.shape[2] - 1) * TEMPORAL_STRIDE + 1
+        height, width = base.shape[3] * SPATIAL_STRIDE, base.shape[4] * SPATIAL_STRIDE
+
+        if mask.ndim == 2:
+            mask = mask.unsqueeze(0)
+        count = source_video.shape[0]
+        if mask.shape[0] == 1:
+            mask = mask.expand(count, -1, -1)
+        elif mask.shape[0] != count:
+            raise ValueError(
+                f"mask has {mask.shape[0]} frames but source_video has {count}. "
+                "They must match, or use a single mask."
+            )
+
+        # WanSCAILToVideo outputs the offset of the *next* chunk.
+        start = max(0, int(video_frame_offset) - length)
+        if start >= count:
+            raise ValueError(
+                f"This chunk starts at frame {start}, but source_video only has {count} frames."
+            )
+        frames = source_video[start : start + length, ..., :3]
+        mask = mask[start : start + length]
+
+        frames = comfy.utils.common_upscale(
+            frames.movedim(-1, 1), width, height, "bicubic", "center"
+        ).movedim(1, -1).clamp(0.0, 1.0)
+        mask = comfy.utils.common_upscale(
+            mask.unsqueeze(1).float().to(frames.device), width, height, "bilinear", "center"
+        )
+        mask = (mask > 0.5).float()
+        if grow_mask > 0:
+            size = 2 * int(grow_mask) + 1
+            mask = F.max_pool2d(mask, (size, 1), stride=1, padding=(int(grow_mask), 0))
+            mask = F.max_pool2d(mask, (1, size), stride=1, padding=(0, int(grow_mask)))
+        mask = mask[:, 0]
+
+        # Frames past the end of the source have nothing to keep, so generate them.
+        missing = length - frames.shape[0]
+        if missing > 0:
+            frames = torch.cat([frames, frames[-1:].repeat(missing, 1, 1, 1)], dim=0)
+            mask = torch.cat([mask, torch.ones_like(mask[:1]).repeat(missing, 1, 1)], dim=0)
+
+        if masked_frames == FILL_BLEND:
+            frames = _blend_blank_frames(frames, (mask.amin(dim=(1, 2)) > 0.5).tolist())
+
+        samples = vae.encode(frames).to(device=base.device, dtype=base.dtype)
+        if samples.shape[1:] != base.shape[1:]:
+            raise ValueError(
+                f"Encoded video is {tuple(samples.shape)} but the latent is {tuple(base.shape)}. "
+                "Use the same WAN VAE as WanSCAILToVideo."
+            )
+        samples = samples.repeat(base.shape[0], 1, 1, 1, 1)
+        noise_mask = _group_mask(mask)[None, None].to(device=base.device, dtype=base.dtype)
+
+        # Keep the previous_frames anchor WanSCAILToVideo already locked in.
+        anchor = latent.get("noise_mask")
+        if anchor is not None:
+            anchor = anchor.to(noise_mask)
+            samples = torch.where(anchor < 0.5, base, samples)
+            noise_mask = torch.minimum(noise_mask, anchor)
+
+        out = dict(latent)
+        out["samples"] = samples
+        out["noise_mask"] = noise_mask
+        return (out, _ungroup_mask(noise_mask[0, 0]).cpu().float())
