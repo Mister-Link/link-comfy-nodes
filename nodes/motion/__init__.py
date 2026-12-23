@@ -5,6 +5,7 @@ from .hybrid_mamomask import (
     HybridMaMoMaskPreviewAnimation,
 )
 from .kimodo_nodes import KimodoExportFBX, KimodoGenerate, KimodoPreviewAnimation, KimodoT2M
+from .text_to_motion import TextToMotionT2M
 
 __all__ = [
     "HybridMaMoMaskLoader",
@@ -15,4 +16,5 @@ __all__ = [
     "KimodoPreviewAnimation",
     "KimodoExportFBX",
     "KimodoT2M",
+    "TextToMotionT2M",
 ]

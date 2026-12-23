@@ -451,7 +451,63 @@ const NODE_CONFIG = {
     minPreviewHeight: 320,
     defaultSize: [512, 760],
   },
+  "Text to Motion (T2M)": {
+    extensionName: "text_to_motion.t2m",
+    widgetType: "TEXT_TO_MOTION_PREVIEW",
+    saveEndpoint: "/text_to_motion/export_fbx",
+    minPreviewHeight: 320,
+    defaultSize: [512, 760],
+  },
 };
+
+const T2M_WIDGETS = {
+  Kimodo: ["duration", "path_shape", "path_length", "text_guidance"],
+  HybridMaMoMask: ["model", "duration_seconds", "timesteps", "cond_scale", "res_cond_scale",
+                   "temperature", "topk_filter_thres", "gsample"],
+  "CAR-T2M": ["car_path_shape", "car_path_length", "path_amplitude", "temperature"],
+};
+
+function setT2MWidgetVisible(widget, visible) {
+  if (!widget) return;
+  if (widget._t2mOriginalComputeSize === undefined) {
+    widget._t2mOriginalComputeSize = widget.computeSize;
+  }
+  widget.hidden = !visible;
+  widget.computeSize = visible ? widget._t2mOriginalComputeSize : () => [0, -4];
+}
+
+function wireT2MControls(nodeType) {
+  const onNodeCreated = nodeType.prototype.onNodeCreated;
+  nodeType.prototype.onNodeCreated = function() {
+    const result = onNodeCreated?.apply(this, arguments);
+    const modelWidget = this.widgets?.find(widget => widget.name === "model_type");
+    const update = () => {
+      const active = new Set(T2M_WIDGETS[modelWidget?.value] || []);
+      const names = new Set(Object.values(T2M_WIDGETS).flat());
+      for (const name of names) {
+        setT2MWidgetVisible(this.widgets?.find(widget => widget.name === name), active.has(name));
+      }
+      this.setSize([this.size[0], Math.max(this.size[1], this.computeSize()[1])]);
+      this.setDirtyCanvas(true, true);
+    };
+    if (modelWidget) {
+      const callback = modelWidget.callback;
+      modelWidget.callback = (...args) => {
+        const value = callback?.apply(modelWidget, args);
+        update();
+        return value;
+      };
+    }
+    requestAnimationFrame(update);
+    const onConfigure = this.onConfigure;
+    this.onConfigure = function() {
+      const value = onConfigure?.apply(this, arguments);
+      requestAnimationFrame(update);
+      return value;
+    };
+    return result;
+  };
+}
 
 function wireTextWidgets(nodeType, labels, { keepSize = false } = {}) {
   const onNodeCreated = nodeType.prototype.onNodeCreated;
@@ -656,6 +712,17 @@ app.registerExtension({
     if (nodeData.name !== "Kimodo T2M") return;
     const config = NODE_CONFIG["Kimodo T2M"];
     wireTextWidgets(nodeType, { text: "Motion description" }, { keepSize: true });
+    wirePreviewNode(nodeType, config.widgetType, config);
+  }
+});
+
+app.registerExtension({
+  name: NODE_CONFIG["Text to Motion (T2M)"].extensionName,
+  async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData.name !== "Text to Motion (T2M)") return;
+    const config = NODE_CONFIG["Text to Motion (T2M)"];
+    wireTextWidgets(nodeType, { text: "Motion description" }, { keepSize: true });
+    wireT2MControls(nodeType);
     wirePreviewNode(nodeType, config.widgetType, config);
   }
 });
