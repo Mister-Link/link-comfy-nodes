@@ -459,6 +459,7 @@ const NODE_CONFIG = {
     previewHeight: 512,
     defaultSize: [512, 820],
     fitInitialSize: true,
+    pinPreviewToEnd: true,
   },
 };
 
@@ -658,6 +659,21 @@ function wirePreviewNode(nodeType, widgetType = "KIMODO_MOTION_PREVIEW", options
         this.setSize([this.size[0], this.computeSize()[1]]);
         this.setDirtyCanvas(true, true);
       });
+    }
+    if (options.pinPreviewToEnd) {
+      const settleWidgetOrder = () => {
+        const pinned = [widget, saveButton].filter(Boolean);
+        for (const item of pinned) {
+          const index = this.widgets.indexOf(item);
+          if (index >= 0) this.widgets.splice(index, 1);
+        }
+        this.widgets.push(...pinned);
+        this.setSize([this.size[0], this.computeSize()[1]]);
+        this.setDirtyCanvas(true, true);
+      };
+      // ComfyUI's execution-control widget is added by a later nodeCreated
+      // extension, so wait until that hook has finished before pinning ours.
+      requestAnimationFrame(() => requestAnimationFrame(settleWidgetOrder));
     }
 
     const onExecuted = this.onExecuted;
