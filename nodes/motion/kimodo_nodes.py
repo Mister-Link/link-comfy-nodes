@@ -59,9 +59,6 @@ MNTP_REPO = "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp"
 SUPERVISED_REPO = "McGill-NLP/LLM2Vec-Meta-Llama-3-8B-Instruct-mntp-supervised"
 PATH_SHAPES = ["none", "static", "straight", "left", "right", "s_curve", "zigzag"]
 
-# SOMA-30 joint order (kimodo somaskel30) -> SMPL-22 order of the FBX template.
-SOMA30_FOR_SMPL22 = [0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29, 4, 10, 16, 6, 11, 17, 12, 18, 13, 19]
-
 
 @dataclass
 class KimodoMotionData:
@@ -209,33 +206,6 @@ def _t2m_filename(prefix: str, tz_offset: float | None = None) -> str:
     """
     when = time.localtime() if tz_offset is None else time.gmtime(time.time() - tz_offset * 60)
     return f"{_safe_stem(prefix)}-{time.strftime('%b-%d-%Y-%H-%M-%S', when).lower()}.fbx"
-
-
-def _write_fbx(motion: KimodoMotionData, output_path: Path) -> None:
-    """Write one FBX through the isolated SDK worker."""
-    rot_matrices = motion.global_rot_mats[:, SOMA30_FOR_SMPL22]
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # FBX SDK can segfault at interpreter shutdown: run it in a short-lived process.
-    with tempfile.TemporaryDirectory(prefix="kimodo_fbx_") as work_dir:
-        motion_path = Path(work_dir) / "motion.npz"
-        np.savez(
-            motion_path,
-            rotations=np.asarray(rot_matrices, dtype=np.float32),
-            translations=np.asarray(motion.root_positions, dtype=np.float32),
-            fps=np.asarray([float(motion.fps)], dtype=np.float32),
-        )
-        worker = subprocess.run(
-            [sys.executable, str(ROOT / "kimodo_fbx_worker.py"), str(motion_path), str(output_path)],
-            capture_output=True, text=True, timeout=180,
-        )
-
-    if worker.stdout:
-        print(worker.stdout.rstrip(), flush=True)
-    if worker.stderr:
-        print(worker.stderr.rstrip(), file=sys.stderr, flush=True)
-    if worker.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
-        raise RuntimeError(f"FBX export failed: {output_path}")
 
 
 def generate_motion(text, duration, path_shape, path_length, seed, text_guidance) -> KimodoMotionData:

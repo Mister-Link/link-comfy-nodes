@@ -1,4 +1,4 @@
-"""Isolated FBX SDK worker for the Kimodo ComfyUI nodes."""
+"""Isolated FBX SDK worker for Kimodo and CAR-T2M motions."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: fbx_worker.py MOTION_NPZ OUTPUT_FBX", file=sys.stderr)
+    if len(sys.argv) != 4:
+        print("usage: fbx_worker.py MOTION_NPZ OUTPUT_FBX STACK_NAME", file=sys.stderr)
         return 2
 
     motion_path = Path(sys.argv[1])
@@ -39,6 +39,7 @@ def main() -> int:
         save_path=str(output_path),
         fps=fps,
         scale=100.0,
+        stack_name=sys.argv[3],
     )
     if not ok:
         print(f"FBX export failed: {output_path}", file=sys.stderr)

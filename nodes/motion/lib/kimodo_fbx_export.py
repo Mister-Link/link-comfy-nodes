@@ -41,6 +41,7 @@ def write_fbx_with_character(
     save_path: str,
     fps: float = 30.0,
     scale: float = 100.0,
+    stack_name: str = "Kimodo_Motion",
 ) -> bool:
     """
     Animate a rigged template FBX with 22-joint MotionStreamer output and save.
@@ -121,7 +122,7 @@ def write_fbx_with_character(
             if s:
                 s.Destroy()
 
-        stack = fbx.FbxAnimStack.Create(scene, "Kimodo_Motion")
+        stack = fbx.FbxAnimStack.Create(scene, stack_name)
         layer = fbx.FbxAnimLayer.Create(scene, "Base Layer")
         stack.AddMember(layer)
 
