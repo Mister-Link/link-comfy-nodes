@@ -42,7 +42,6 @@ _SPACE_ROOT_FILES = [
     "requirements.txt",
 ]
 _LOCAL_FBX_LIB = CURRENT_DIR / "lib" / "ms_fbx_export.py"
-_LOCAL_TEMPLATE_FBX = CURRENT_DIR / "assets" / "boy_Rigging_smplx_tex.fbx"
 
 _BONES_22 = [
     (0, 2), (2, 5), (5, 8), (8, 11),

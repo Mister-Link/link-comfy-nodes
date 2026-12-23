@@ -1,4 +1,8 @@
-"""All-in-one Text to Motion node: generate, preview and export for every backend."""
+"""All-in-one Text to Motion node: generate, preview and export for every backend.
+
+Importing this module must stay free of setup. Weights, the FBX template and the
+Kimodo worker are fetched or started only by a run that selects a model needing them.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from . import hybrid_mamomask, kimodo_nodes
-from .kimodo_nodes import _t2m_filename
+from .kimodo_nodes import _MODELS_DIR, _t2m_filename
 
 try:
     from aiohttp import web
@@ -36,6 +40,12 @@ SOMA30_FOR_SMPL22 = [
 FBX_WORKER = Path(__file__).resolve().parent / "kimodo_fbx_worker.py"
 # nlf_studio identifies a renamed FBX's source by these names; keep them stable.
 FBX_STACK_NAMES = {"Kimodo": "Kimodo_Motion", "CAR-T2M": "CAR-T2M_Motion"}
+
+# Rigged character that Kimodo and CAR-T2M motions are exported onto.
+FBX_TEMPLATE_REPO = "tencent/HY-Motion-1.0"
+FBX_TEMPLATE_REVISION = "620dd559f8d964aac2f82f1204fe6a35ad8ad14d"
+FBX_TEMPLATE_FILE = "assets/wooden_models/boy_Rigging_smplx_tex.fbx"
+FBX_TEMPLATE_DIR = _MODELS_DIR / "text_to_motion"
 
 _T2M_EXPORTS = {}
 _T2M_EXPORTS_LOCK = threading.Lock()
@@ -59,8 +69,21 @@ def _preview_json(motion) -> dict:
     }
 
 
+def _ensure_fbx_template() -> Path:
+    path = FBX_TEMPLATE_DIR / FBX_TEMPLATE_FILE
+    if not path.exists():
+        from huggingface_hub import hf_hub_download
+
+        print(f"[Text to Motion] Downloading the FBX template from {FBX_TEMPLATE_REPO}", flush=True)
+        hf_hub_download(
+            FBX_TEMPLATE_REPO, FBX_TEMPLATE_FILE, revision=FBX_TEMPLATE_REVISION, local_dir=str(FBX_TEMPLATE_DIR)
+        )
+    return path
+
+
 def _write_soma_fbx(motion, stack_name: str, output_path: Path) -> None:
     """Export a SOMA-30 motion in a short-lived process: the FBX SDK can segfault at exit."""
+    template_path = _ensure_fbx_template()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="t2m_fbx_") as work_dir:
         motion_path = Path(work_dir) / "motion.npz"
@@ -71,7 +94,7 @@ def _write_soma_fbx(motion, stack_name: str, output_path: Path) -> None:
             fps=np.asarray([float(motion.fps)], dtype=np.float32),
         )
         worker = subprocess.run(
-            [sys.executable, str(FBX_WORKER), str(motion_path), str(output_path), stack_name],
+            [sys.executable, str(FBX_WORKER), str(motion_path), str(output_path), stack_name, str(template_path)],
             capture_output=True,
             text=True,
             timeout=180,
@@ -85,8 +108,6 @@ def _write_soma_fbx(motion, stack_name: str, output_path: Path) -> None:
 
 
 def _write_hybrid_fbx(motion, output_path: Path) -> None:
-    if not hybrid_mamomask._LOCAL_FBX_LIB.exists() or not hybrid_mamomask._LOCAL_TEMPLATE_FBX.exists():
-        raise RuntimeError("HybridMaMoMask FBX export assets were not found in link-comfy-nodes.")
 
     exporter = hybrid_mamomask._load_module_from_path(
         "text_to_motion_hybrid_mamomask_fbx_export", hybrid_mamomask._LOCAL_FBX_LIB
@@ -96,7 +117,7 @@ def _write_hybrid_fbx(motion, output_path: Path) -> None:
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ok = exporter.write_fbx_from_positions(
-        template_fbx_path=str(hybrid_mamomask._LOCAL_TEMPLATE_FBX),
+        template_fbx_path="",  # unused: this exporter builds its own skeleton
         xyz=motion.xyz,
         save_path=str(output_path),
         fps=float(motion.fps),
@@ -220,6 +241,8 @@ class TextToMotionT2M:
         path_amplitude=1.5,
     ):
         model_type = str(model_type)
+        if model_type in FBX_STACK_NAMES:
+            _ensure_fbx_template()  # now, so Save FBX is instant later
         if model_type == "Kimodo":
             motion = kimodo_nodes.generate_motion(
                 text, duration, path_shape, path_length, seed, text_guidance

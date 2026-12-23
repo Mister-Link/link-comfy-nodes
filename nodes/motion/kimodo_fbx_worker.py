@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print("usage: fbx_worker.py MOTION_NPZ OUTPUT_FBX STACK_NAME", file=sys.stderr)
+    if len(sys.argv) != 5:
+        print("usage: fbx_worker.py MOTION_NPZ OUTPUT_FBX STACK_NAME TEMPLATE_FBX", file=sys.stderr)
         return 2
 
     motion_path = Path(sys.argv[1])
@@ -33,7 +33,7 @@ def main() -> int:
     spec.loader.exec_module(exporter)
 
     ok = exporter.write_fbx_with_character(
-        template_fbx_path=str(ROOT / "assets" / "boy_Rigging_smplx_tex.fbx"),
+        template_fbx_path=sys.argv[4],
         rot_matrices=rotations,
         translations=translations,
         save_path=str(output_path),
