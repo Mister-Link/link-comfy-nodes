@@ -38,7 +38,7 @@ class WANLoopBridge:
     )
     OUTPUT_TOOLTIPS = (
         "Context before the seam, masked replacement frames, and context after the seam.",
-        "White for frames to generate. Alignment padding is black; repeated frames keep the mask of the frames they copy.",
+        "White only for frames that will be inserted into the final animation; sampler padding is black.",
         "Final full-animation frame count after skipping seam frames and inserting the requested frames.",
         "Metadata for WAN Unloop Bridge to remove the seam window and insert only generated frames.",
         "Actual WAN-valid frame count of the sampling segment.",
@@ -86,15 +86,13 @@ class WANLoopBridge:
                     "INT",
                     {
                         "default": 4,
-                        "min": 1,
+                        "min": 4,
                         "max": 9996,
-                        "step": 1,
+                        "step": 4,
                         "tooltip": (
-                            "Number of generated frames inserted into the skipped seam (any value above 0). "
-                            "If this is a multiple of 4 and context_frames + insert_frames is a WAN length "
-                            "(5, 9, 13, ...), the generated frames are aligned to WAN's 4-frame groups. "
-                            "Otherwise the segment's first frames are repeated at its end, with the same "
-                            "mask, to reach a WAN length."
+                            "Number of generated frames inserted into the skipped seam (multiples of 4). "
+                            "WAN generates in 4-frame groups; a group shared with context frames makes "
+                            "the generated frames copy the frames around the seam."
                         ),
                     },
                 ),
@@ -111,7 +109,7 @@ class WANLoopBridge:
                         ),
                     },
                 ),
-            },
+            }
         }
 
     def create(
@@ -133,8 +131,12 @@ class WANLoopBridge:
             raise ValueError("skip_end_frames must be non-negative.")
         if skip_begin_frames < 0:
             raise ValueError("skip_begin_frames must be non-negative.")
-        if insert_frames < 1:
-            raise ValueError(f"insert_frames must be above 0; received {insert_frames}.")
+        if insert_frames < 4 or insert_frames % 4 != 0:
+            raise ValueError(
+                f"insert_frames must be a multiple of 4 (4, 8, 12, ...); received {insert_frames}. "
+                "WAN generates in 4-frame groups, so other counts make the bridge frames copy "
+                "their neighbours."
+            )
         if context_frames < 2:
             raise ValueError(
                 "context_frames must be at least 2 so the bridge has source context "
@@ -188,12 +190,10 @@ class WANLoopBridge:
         )
         # WAN's VAE packs frames as [1] + groups of 4. A generated frame that
         # shares a group with fixed context frames gets pinned to them (it
-        # comes out as a near-copy of the neighbouring context frame). When both
-        # insert_frames and the segment length suit WAN, pad the front so the
-        # generated window starts and ends on group boundaries. Otherwise only
-        # pad the end, by wrapping around to the segment's own first frames.
-        repeat_first = insert_frames % 4 != 0 or base_segment_count % 4 != 1
-        padding_before_count = 0 if repeat_first else (1 - context_before_frames) % 4
+        # comes out as a near-copy of the neighbouring context frame). Pad the
+        # front so the generated window starts on a group boundary; since
+        # insert_frames is a multiple of 4 it then also ends on one.
+        padding_before_count = (1 - context_before_frames) % 4
         padding_after_count = (1 - (padding_before_count + base_segment_count)) % 4
         segment_padding_count = padding_before_count + padding_after_count
 
@@ -222,8 +222,8 @@ class WANLoopBridge:
         )
         padding_after = _padding_slice(
             keep_begin + context_after_frames,
-            keep_begin + context_after_frames + (0 if repeat_first else padding_after_count),
-            0 if repeat_first else padding_after_count,
+            keep_begin + context_after_frames + padding_after_count,
+            padding_after_count,
             after_context,
         )
 
@@ -262,15 +262,6 @@ class WANLoopBridge:
             dim=0,
         )
 
-        if repeat_first and padding_after_count:
-            # At most 3 frames, and the segment always has at least 3.
-            segment_frames = torch.cat(
-                (segment_frames, segment_frames[:padding_after_count]), dim=0
-            )
-            segment_mask = torch.cat(
-                (segment_mask, segment_mask[:padding_after_count]), dim=0
-            )
-
         segment_frame_count = int(segment_frames.shape[0])
         if (segment_frame_count - 1) % 4 != 0:
             raise RuntimeError(
@@ -289,8 +280,7 @@ class WANLoopBridge:
             "context_before_frames": context_before_frames,
             "context_after_frames": context_after_frames,
             "padding_before_frames": int(padding_before.shape[0]),
-            "padding_after_frames": padding_after_count,
-            "repeat_first_frames": repeat_first,
+            "padding_after_frames": int(padding_after.shape[0]),
             "keep_begin": keep_begin,
             "keep_end": keep_end,
             "source_frame_count": source_frame_count,
