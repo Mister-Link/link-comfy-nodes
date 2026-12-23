@@ -33,6 +33,28 @@ class FakeVAE:
         return torch.full((1, 16, (t - 1) // 4 + 1, h // 8, w // 8), 5.0)
 
 
+class WAN21_SCAIL2:
+    class model_sampling:
+        @staticmethod
+        def noise_scaling(sigma, noise, latent):
+            return sigma * noise + (1 - sigma) * latent
+
+    def concat_cond(self, **kwargs):
+        return (1 - kwargs["denoise_mask"][:, :1]).repeat(1, 4, 1, 1, 1)
+
+
+class FakeModel:
+    def __init__(self, base=None):
+        self.model = base or WAN21_SCAIL2()
+        self.patches = {}
+
+    def clone(self):
+        return FakeModel(self.model)
+
+    def add_object_patch(self, name, value):
+        self.patches[name] = value
+
+
 def _base(t_lat=6, batch=1):
     return {"samples": torch.zeros(batch, 16, t_lat, 4, 4)}
 
@@ -41,7 +63,9 @@ class SCAILMaskedLatentTest(unittest.TestCase):
     def run_node(self, mask, latent=None, frames=21, **kwargs):
         vae = FakeVAE()
         video = torch.arange(frames).float().view(-1, 1, 1, 1).expand(-1, 32, 32, 3) / 100
-        out, actual = MODULE.SCAILMaskedLatent().build(latent or _base(), vae, video, mask, **kwargs)
+        out, actual, _ = MODULE.SCAILMaskedLatent().build(
+            FakeModel(), latent or _base(), vae, video, mask, **kwargs
+        )
         return out, actual, vae
 
     def test_frames_map_to_wan_groups(self):
@@ -70,7 +94,9 @@ class SCAILMaskedLatentTest(unittest.TestCase):
         video[9:] = 0.5
         for mode, expected in (("blend neighbours", [0.1, 0.2, 0.3, 0.4]), ("keep source", [1.0] * 4)):
             vae = FakeVAE()
-            MODULE.SCAILMaskedLatent().build(_base(), vae, video, mask, masked_frames=mode)
+            MODULE.SCAILMaskedLatent().build(
+                FakeModel(), _base(), vae, video, mask, masked_frames=mode
+            )
             torch.testing.assert_close(vae.frames[5:9, 0, 0, 0], torch.tensor(expected))
 
     def test_anchor_offset_and_short_source(self):
@@ -85,6 +111,35 @@ class SCAILMaskedLatentTest(unittest.TestCase):
         self.assertAlmostEqual(float(vae.frames[8, 0, 0, 0]), 0.24, places=5)
         self.assertEqual(out["noise_mask"][0, 0, :, 0, 0].tolist(), [0, 0, 0, 0, 1, 1])
         self.assertEqual(out["samples"][1, 0, :, 0, 0].tolist(), [9, 9, 5, 5, 5, 5])
+
+    def test_only_leading_history_is_clean(self):
+        model = FakeModel()
+        patched = MODULE._patch_model(model)
+        self.assertEqual(model.patches, {})
+        latent, noise = torch.zeros(1, 16, 6, 4, 4), torch.ones(1, 16, 6, 4, 4)
+        cases = (
+            ([0, 0, 1, 1, 0, 0], [1, 1, 0, 0, 0, 0]),
+            ([0, 0, 0, 0, 1, 0], [1, 1, 0, 0, 0, 0]),
+            ([0, 1, 1, 0, 0, 0], [1, 0, 0, 0, 0, 0]),
+            ([1, 1, 0, 0, 0, 0], [0] * 6),
+        )
+        for generate, clean in cases:
+            mask = torch.tensor(generate).float().view(1, 1, 6, 1, 1).repeat(1, 16, 1, 4, 4)
+            flags = patched.patches["concat_cond"](denoise_mask=mask)
+            self.assertEqual(flags[0, 0, :, 0, 0].tolist(), clean)
+            shown = patched.patches["scale_latent_inpaint"](
+                x=None, sigma=torch.tensor([0.75]), noise=noise, latent_image=latent, denoise_mask=mask
+            )
+            self.assertEqual(shown[0, 0, :, 0, 0].tolist(), [0.0 if c else 0.75 for c in clean])
+
+    def test_partly_masked_frame_is_not_history(self):
+        mask = torch.zeros(1, 16, 6, 4, 4)
+        mask[..., 0, 0] = 1
+        self.assertFalse(MODULE._clean_history(mask).any())
+
+    def test_other_models_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "needs a SCAIL-2 model"):
+            MODULE._patch_model(FakeModel(object()))
 
     def test_mismatched_mask_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "mask has 7 frames"):

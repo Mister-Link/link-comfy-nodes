@@ -1,9 +1,13 @@
 """Experimental: turn a source video + per-frame mask into a SCAIL-2 inpaint latent.
 
-SCAIL-2 has a "this latent frame is already clean" channel that ComfyUI fills from
-the latent's noise_mask. WanSCAILToVideo only uses it for previous_frames; this node
-sets it from an arbitrary mask. Needs a native sampler (KSampler etc.), not
-WanVideoWrapper's, which does not fill that channel.
+SCAIL-2 was trained with up to 5 clean "history" frames at the start of a clip, marked
+by a dedicated input channel. By default ComfyUI marks every kept latent frame that way
+and feeds it in noise-free, including ones after the masked part. The model never saw
+that, and generated frames drift brighter and more saturated towards them.
+
+So only the leading history is presented as clean here. Every other kept area is shown at
+the same noise level as the frames being generated and pinned to the source each step.
+Needs a native sampler (KSampler etc.), not WanVideoWrapper's.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import torch.nn.functional as F
 
 TEMPORAL_STRIDE = 4
 SPATIAL_STRIDE = 8
+HISTORY_LATENT_FRAMES = 2  # 5 video frames, what SCAIL-2 was trained with
 FILL_BLEND = "blend neighbours"
 FILL_SOURCE = "keep source"
 
@@ -56,22 +61,63 @@ def _blend_blank_frames(frames: torch.Tensor, blank: list[bool]) -> torch.Tensor
     return out
 
 
+def _clean_history(denoise_mask: torch.Tensor) -> torch.Tensor:
+    """(T_lat,) bool: fully kept frames at the start, up to the trained history length."""
+    kept = denoise_mask.amax(dim=(0, 1, 3, 4)) < 0.5
+    history = torch.cumprod(kept.int(), dim=0).bool()
+    history[HISTORY_LATENT_FRAMES:] = False
+    return history
+
+
+def _patch_model(model):
+    """Clone the model so only leading history frames are treated as clean."""
+    base = model.model
+    if type(base).__name__ != "WAN21_SCAIL2":
+        raise ValueError(
+            "SCAIL Masked Latent needs a SCAIL-2 model (e.g. wan2.1_14B_SCAIL_2_fp16). "
+            f"Got {type(base).__name__}; SCAIL-preview has no clean-frame input."
+        )
+    concat_cond = type(base).concat_cond
+
+    def history_concat_cond(**kwargs):
+        out = concat_cond(base, **kwargs)
+        mask = kwargs.get("denoise_mask")
+        if out is None or mask is None or mask.ndim != 5:
+            return out
+        return out * _clean_history(mask).to(out).view(1, 1, -1, 1, 1)
+
+    def history_scale_latent_inpaint(sigma, noise, latent_image, denoise_mask=None, **kwargs):
+        sigma = sigma.reshape([sigma.shape[0]] + [1] * (noise.ndim - 1))
+        noised = base.model_sampling.noise_scaling(sigma, noise, latent_image)
+        if denoise_mask is None or denoise_mask.ndim != 5:
+            return noised
+        history = _clean_history(denoise_mask).to(noised.device).view(1, 1, -1, 1, 1)
+        return torch.where(history, latent_image, noised)
+
+    patched = model.clone()
+    patched.add_object_patch("concat_cond", history_concat_cond)
+    patched.add_object_patch("scale_latent_inpaint", history_scale_latent_inpaint)
+    return patched
+
+
 class SCAILMaskedLatent:
     """Lock the black areas of a mask to a source video and let SCAIL-2 regenerate the rest."""
 
     CATEGORY = "conditioning/video_models"
     EXPERIMENTAL = True
     DESCRIPTION = (
-        "Experimental. Place between WanSCAILToVideo's latent output and a native sampler "
-        "(KSampler). White frames are regenerated, black ones stay as the source video. Works for "
-        "whole frames; masking only part of a frame gave garbage in testing."
+        "Experimental. Place between WanSCAILToVideo and a native sampler (KSampler): both the "
+        "model and latent outputs must go to the sampler. White areas or frames are "
+        "regenerated, black ones follow the source video. Kept frames right after a regenerated "
+        "gap can decode with ghosting, so put the originals back (WAN Unloop Bridge does)."
     )
-    RETURN_TYPES = ("LATENT", "MASK")
-    RETURN_NAMES = ("latent", "actual_mask")
+    RETURN_TYPES = ("LATENT", "MASK", "MODEL")
+    RETURN_NAMES = ("latent", "actual_mask", "model")
     OUTPUT_TOOLTIPS = (
         "Source video latent with the mask attached. Connect to the sampler's latent input.",
         "What will really be regenerated once the mask is rounded out to WAN's 4-frame groups "
         "and 8-pixel blocks.",
+        "SCAIL-2 model set up for the mask. Connect to the sampler, or colors will drift.",
     )
     FUNCTION = "build"
 
@@ -79,6 +125,10 @@ class SCAILMaskedLatent:
     def INPUT_TYPES(cls):
         return {
             "required": {
+                "model": (
+                    "MODEL",
+                    {"tooltip": "SCAIL-2 model, after any LoRA, shift or NAG nodes."},
+                ),
                 "latent": (
                     "LATENT",
                     {"tooltip": "Latent output of WanSCAILToVideo. Sets the size and length."},
@@ -138,6 +188,7 @@ class SCAILMaskedLatent:
 
     def build(
         self,
+        model,
         latent,
         vae,
         source_video,
@@ -148,6 +199,7 @@ class SCAILMaskedLatent:
     ):
         import comfy.utils
 
+        patched_model = _patch_model(model)
         base = latent["samples"]
         if base.ndim != 5:
             raise ValueError("latent must be a video latent from WanSCAILToVideo.")
@@ -215,4 +267,4 @@ class SCAILMaskedLatent:
         out = dict(latent)
         out["samples"] = samples
         out["noise_mask"] = noise_mask
-        return (out, _ungroup_mask(noise_mask[0, 0]).cpu().float())
+        return (out, _ungroup_mask(noise_mask[0, 0]).cpu().float(), patched_model)
