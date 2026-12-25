@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import numpy as np
+import math
 
 
 class WANFrameCalculatorNode:
-    RETURN_TYPES: tuple[str, ...] = ("INT",)
-    RETURN_NAMES: tuple[str, ...] = ("wan_frames",)
-    FUNCTION: str = "calculate_wan_frames"
-    CATEGORY: str = "animation/utils"
+    RETURN_TYPES = ("INT",)
+    RETURN_NAMES = ("wan_frames",)
+    FUNCTION = "calculate_wan_frames"
+    CATEGORY = "animation/utils"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -33,14 +33,6 @@ class WANFrameCalculatorNode:
         }
 
     def calculate_wan_frames(self, frame_count: int, rounding_mode: str):
-        if frame_count <= 1:
-            return (1,)
-
-        if rounding_mode == "max":
-            wan_frames = 1 + (int(np.ceil((frame_count - 1) / 4)) * 4)
-        elif rounding_mode == "min":
-            wan_frames = 1 + (int(np.floor((frame_count - 1) / 4)) * 4)
-        else:
-            wan_frames = 1 + (round((frame_count - 1) / 4) * 4)
-
-        return (wan_frames,)
+        rounding = {"max": math.ceil, "min": math.floor}.get(rounding_mode, round)
+        groups = rounding(max(0, frame_count - 1) / 4)
+        return (1 + groups * 4,)

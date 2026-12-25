@@ -3,8 +3,10 @@ from __future__ import annotations
 import torch
 
 
-def _is_wan_valid(count: int) -> bool:
-    return count >= 1 and (count - 1) % 4 == 0
+from .sequence import is_wan_length
+
+# Looped batches repeat this many frames from the other side of the seam at each end.
+OVERLAP = 2
 
 
 class ShiftPoseFramesNode:
@@ -45,49 +47,28 @@ class ShiftPoseFramesNode:
         }
 
     def calculate(self, frames: torch.Tensor, blank_frames: int):
-        input_frame_count = int(frames.shape[0])
-        split = input_frame_count // 2
-        end_portion = frames[split:]
-        start_portion = frames[:split]
-        end_num_frames = int(end_portion.shape[0])
-        start_num_frames = int(start_portion.shape[0])
         is_loop = blank_frames > 0
-
-        if is_loop and (end_num_frames < 2 or start_num_frames < 2):
-            raise ValueError(
-                "Shift Pose Frames with blank_frames > 0 requires at least 2 frames on both sides of the split."
-            )
-
+        shifted, shift = frames, 0
         if is_loop:
-            _, height, width, channels = frames.shape
-            black = torch.zeros(
-                blank_frames,
-                height,
-                width,
-                channels,
-                dtype=frames.dtype,
-                device=frames.device,
-            )
-            seq = torch.cat([end_portion, black, start_portion], dim=0)
-            prefix = start_portion[-2:]
-            suffix = end_portion[:2]
-            shifted_frames = torch.cat([prefix, seq, suffix], dim=0)
-            shift = end_num_frames + blank_frames
-        else:
-            shifted_frames = frames
-            shift = 0
+            split = len(frames) // 2
+            start, end = frames[:split], frames[split:]
+            if len(start) < OVERLAP:
+                raise ValueError(
+                    "Shift Pose Frames with blank_frames > 0 requires at least 2 frames on both sides of the split."
+                )
+            blanks = frames.new_zeros((blank_frames, *frames.shape[1:]))
+            shifted = torch.cat([start[-OVERLAP:], end, blanks, start, end[:OVERLAP]])
+            shift = len(end) + blank_frames
 
-        out_total = int(shifted_frames.shape[0])
-        if not _is_wan_valid(out_total):
+        if not is_wan_length(len(shifted)):
             raise ValueError(
-                f"Shift Pose Frames received {input_frame_count} input frames and "
-                f"{blank_frames} blank frames, producing {out_total} total frames "
+                f"Shift Pose Frames received {len(frames)} input frames and "
+                f"{blank_frames} blank frames, producing {len(shifted)} total frames "
                 "(including 4 overlap frames when looping). WAN requires a frame "
                 "count of 1 + (4*n): 1, 5, 9, 13, ... Adjust the input or blank "
                 "frame count."
             )
-
-        return (shifted_frames, out_total, shift, blank_frames, is_loop)
+        return (shifted, len(shifted), shift, blank_frames, is_loop)
 
 
 class UnshiftPoseFramesNode:
@@ -125,37 +106,14 @@ class UnshiftPoseFramesNode:
             }
         }
 
-    def calculate(
-        self,
-        frames: torch.Tensor,
-        shift: int,
-        is_loop: bool,
-    ):
-        work = frames
-        shift = max(0, int(shift))
-
-        # Shift Pose Frames emits shift=0 for a pass-through and a positive
-        # value whenever it inserted the midpoint seam/overlap layout. Use
-        # that invariant as a compatibility fallback when the BOOLEAN output
-        # was not connected or was saved incorrectly.
-        loop_layout = bool(is_loop) or shift > 0
-
-        if loop_layout:
-            if int(work.shape[0]) < 4:
+    def calculate(self, frames: torch.Tensor, shift: int, is_loop: bool):
+        # A positive shift also means a loop, in case is_loop was not connected.
+        if is_loop or shift > 0:
+            if len(frames) <= 2 * OVERLAP:
                 raise ValueError(
-                    "Looped Shift Pose Frames input must include the 4 overlap frames."
+                    "Looped Shift Pose Frames input must include the 4 overlap frames "
+                    "and at least one more."
                 )
-            # The sampled batch is already in the desired temporal order.
-            # The four extra outputs are the overlap context at the tail of
-            # the observed loop layout. Rotating the remaining batch by
-            # `shift` incorrectly moves frame 1 into the middle of the
-            # output (for example, 21 -> 1 becomes 1 -> 14).
-            work = work[:-4]
-
-        if int(work.shape[0]) == 0:
-            raise ValueError("No frames remain after removing overlap frames.")
-
-        return (work, int(work.shape[0]))
-
-
-LoopSCAILPoseFramesNode = ShiftPoseFramesNode
+            # The sampled frames are already in playback order, so only drop the overlap.
+            frames = frames[: -2 * OVERLAP]
+        return (frames, len(frames))

@@ -76,72 +76,30 @@ class KSamplerAdvancedDual:
         end_at_step,
         output_mode="both",
     ):
-        if output_mode not in {"both", "leftover_noise_only", "denoised_only"}:
-            output_mode = "both"
-
-        disable_noise = add_noise == "disable"
+        def run(force_full_denoise: bool):
+            (latent,) = common_ksampler(
+                model,
+                noise_seed,
+                steps,
+                cfg,
+                sampler_name,
+                scheduler,
+                positive,
+                negative,
+                latent_image,
+                disable_noise=add_noise == "disable",
+                start_step=start_at_step,
+                last_step=end_at_step,
+                force_full_denoise=force_full_denoise,
+            )
+            return latent
 
         if output_mode == "denoised_only":
-            latent_denoised = common_ksampler(
-                model,
-                noise_seed,
-                steps,
-                cfg,
-                sampler_name,
-                scheduler,
-                positive,
-                negative,
-                latent_image,
-                denoise=1.0,
-                disable_noise=disable_noise,
-                start_step=start_at_step,
-                last_step=end_at_step,
-                force_full_denoise=True,
-            )
-            return (latent_denoised[0], latent_denoised[0])
+            denoised = run(force_full_denoise=True)
+            return (denoised, denoised)
 
-        latent = common_ksampler(
-            model,
-            noise_seed,
-            steps,
-            cfg,
-            sampler_name,
-            scheduler,
-            positive,
-            negative,
-            latent_image,
-            denoise=1.0,
-            disable_noise=disable_noise,
-            start_step=start_at_step,
-            last_step=end_at_step,
-            force_full_denoise=False,
-        )
-
-        if output_mode == "leftover_noise_only":
-            return (latent[0], latent[0])
-
-        # force_full_denoise only differs from the above when end_at_step
-        # truncates the sigma schedule (samplers.py sets sigmas[-1] = 0).
-        # When end_at_step >= steps the two outputs are identical, so skip
-        # the second full sampling pass entirely.
-        if end_at_step < steps:
-            latent_denoised = common_ksampler(
-                model,
-                noise_seed,
-                steps,
-                cfg,
-                sampler_name,
-                scheduler,
-                positive,
-                negative,
-                latent_image,
-                denoise=1.0,
-                disable_noise=disable_noise,
-                start_step=start_at_step,
-                last_step=end_at_step,
-                force_full_denoise=True,
-            )
-        else:
-            latent_denoised = latent
-
-        return (latent[0], latent_denoised[0])
+        latent = run(force_full_denoise=False)
+        # A full denoise only differs when end_at_step cuts the schedule short.
+        if output_mode == "leftover_noise_only" or end_at_step >= steps:
+            return (latent, latent)
+        return (latent, run(force_full_denoise=True))

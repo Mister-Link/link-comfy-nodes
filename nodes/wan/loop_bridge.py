@@ -2,25 +2,18 @@
 
 from __future__ import annotations
 
-import json
-
 import torch
 
+from .sequence import (
+    check_restore_inputs,
+    dump_metadata,
+    frame_mask,
+    image_batch,
+    load_metadata,
+    white_frames,
+)
 
-BRIDGE_METADATA_FORMAT = "link-comfy-nodes/wan-loop-bridge-v2"
-
-
-def _as_image_batch(frames: torch.Tensor, name: str = "frames") -> torch.Tensor:
-    if not isinstance(frames, torch.Tensor):
-        raise ValueError(f"{name} must be an IMAGE tensor.")
-    if frames.ndim == 3:
-        frames = frames.unsqueeze(0)
-    if frames.ndim != 4 or frames.shape[0] < 1:
-        raise ValueError(
-            f"{name} must have shape (frames, height, width, channels) "
-            "with at least one frame."
-        )
-    return frames
+METADATA_FORMAT = "link-comfy-nodes/wan-loop-bridge-v2"
 
 
 def _fit_context(insert_frames: int, context_frames: int, available: int) -> tuple[int, int]:
@@ -157,13 +150,7 @@ class WANLoopBridge:
         insert_frames: int = 4,
         context_frames: int = 4,
     ):
-        frames = _as_image_batch(frames)
-        frame_count = int(frames.shape[0])
-        skip_end_frames = int(skip_end_frames)
-        skip_begin_frames = int(skip_begin_frames)
-        insert_frames = int(insert_frames)
-        context_frames = int(context_frames)
-
+        frames = image_batch(frames, "frames")
         if skip_end_frames < 0:
             raise ValueError("skip_end_frames must be non-negative.")
         if skip_begin_frames < 0:
@@ -175,81 +162,34 @@ class WANLoopBridge:
                 "context_frames must be at least 2 so the bridge has source context "
                 "on both sides of the seam."
             )
-        skipped_frame_count = skip_end_frames + skip_begin_frames
-        if skipped_frame_count >= frame_count:
+
+        keep_begin = skip_begin_frames
+        keep_end = len(frames) - skip_end_frames
+        if keep_begin >= keep_end:
             raise ValueError(
                 "skip_end_frames + skip_begin_frames must leave at least one source frame; "
-                f"received {skipped_frame_count} for {frame_count} input frames."
+                f"received {skip_end_frames + skip_begin_frames} for {len(frames)} input frames."
             )
 
-        source_frame_count = frame_count - skipped_frame_count
-        context_before_frames, context_after_frames = _fit_context(
-            insert_frames, context_frames, source_frame_count
-        )
-
-        # Keep the requested insertion count exact. WAN validity applies to the
-        # sampled bridge segment, not necessarily to the restored final batch.
-        target_total = source_frame_count + insert_frames
-
-        # Skip explicit end and beginning ranges to define the seam window.
-        keep_begin = skip_begin_frames
-        keep_end = frame_count - skip_end_frames
-
-        before_context = frames[
-            keep_end - context_before_frames : keep_end
-        ]
-        after_context = frames[keep_begin : keep_begin + context_after_frames]
-
-        height, width, channels = (
-            int(frames.shape[1]),
-            int(frames.shape[2]),
-            int(frames.shape[3]),
-        )
-        blank_frames = torch.ones(
-            (insert_frames, height, width, channels),
-            dtype=frames.dtype,
-            device=frames.device,
-        )
-
-        segment_frames = torch.cat((before_context, blank_frames, after_context), dim=0)
-        segment_mask = torch.zeros(
-            (int(segment_frames.shape[0]), height, width),
-            dtype=torch.float32,
-            device=frames.device,
-        )
-        segment_mask[context_before_frames : context_before_frames + insert_frames] = 1.0
-
-        segment_frame_count = int(segment_frames.shape[0])
-        if (segment_frame_count - 1) % 4 != 0:
-            raise RuntimeError(
-                "WAN Loop Bridge could not resolve the sampling segment to a valid 1 + 4n length."
+        before, after = _fit_context(insert_frames, context_frames, keep_end - keep_begin)
+        segment = torch.cat(
+            (
+                frames[keep_end - before : keep_end],
+                white_frames(insert_frames, frames),
+                frames[keep_begin : keep_begin + after],
             )
-        metadata = {
-            "format": BRIDGE_METADATA_FORMAT,
-            "input_frame_count": frame_count,
-            "output_frame_count": target_total,
-            "segment_frame_count": segment_frame_count,
-            "skip_end_frames": skip_end_frames,
-            "skip_begin_frames": skip_begin_frames,
-            "insert_frames": insert_frames,
-            "context_frames_requested": context_frames,
-            "context_frames": context_before_frames + context_after_frames,
-            "context_before_frames": context_before_frames,
-            "context_after_frames": context_after_frames,
-            "keep_begin": keep_begin,
-            "keep_end": keep_end,
-            "source_frame_count": source_frame_count,
-            "insert_index": source_frame_count,
-            "generated_segment_offset": context_before_frames,
-            "output_frame_count_wan_valid": (target_total - 1) % 4 == 0,
-        }
-
-        return (
-            segment_frames,
-            segment_mask,
-            json.dumps(metadata, separators=(",", ":")),
-            frames,
         )
+        mask = frame_mask([False] * before + [True] * insert_frames + [False] * after, frames)
+        metadata = dump_metadata(
+            METADATA_FORMAT,
+            input_frame_count=len(frames),
+            segment_frame_count=len(segment),
+            keep_begin=keep_begin,
+            keep_end=keep_end,
+            generated_segment_offset=before,
+            insert_frames=insert_frames,
+        )
+        return (segment, mask, metadata, frames)
 
 
 class WANUnloopBridge:
@@ -285,90 +225,24 @@ class WANUnloopBridge:
             }
         }
 
-    @staticmethod
-    def _parse_metadata(metadata_text: str) -> dict:
-        try:
-            metadata = json.loads(metadata_text)
-        except (TypeError, json.JSONDecodeError) as error:
-            raise ValueError("metadata is not valid WAN Loop Bridge JSON.") from error
-        if not isinstance(metadata, dict) or metadata.get("format") != BRIDGE_METADATA_FORMAT:
-            raise ValueError("metadata is not recognized WAN Loop Bridge metadata.")
-        required = (
-            "input_frame_count",
-            "output_frame_count",
-            "segment_frame_count",
-            "keep_begin",
-            "keep_end",
-            "insert_index",
-            "generated_segment_offset",
-            "insert_frames",
-        )
-        for key in required:
-            if key not in metadata:
-                raise ValueError(f"metadata is missing {key}.")
-        return metadata
-
     def restore(
         self,
         raw_frames: torch.Tensor,
         inpainted_frames: torch.Tensor,
         metadata: str,
     ):
-        raw_frames = _as_image_batch(raw_frames, "raw_frames")
-        inpainted_frames = _as_image_batch(inpainted_frames, "inpainted_frames")
-        metadata = self._parse_metadata(metadata)
-
-        raw_count = int(raw_frames.shape[0])
-        segment_count = int(inpainted_frames.shape[0])
-        if raw_count != int(metadata["input_frame_count"]):
-            raise ValueError(
-                "WAN Unloop Bridge requires the untouched raw batch: "
-                f"metadata expects {metadata['input_frame_count']}, received {raw_count}."
-            )
-        if segment_count != int(metadata["segment_frame_count"]):
-            raise ValueError(
-                "WAN Unloop Bridge received the wrong sampled segment length: "
-                f"metadata expects {metadata['segment_frame_count']}, received {segment_count}."
-            )
-        if tuple(inpainted_frames.shape[1:]) != tuple(raw_frames.shape[1:]):
-            raise ValueError(
-                "raw_frames and inpainted_frames must have matching height, width, and channels."
-            )
-
-        keep_begin = int(metadata["keep_begin"])
-        keep_end = int(metadata["keep_end"])
-        if keep_begin < 0 or keep_end > raw_count or keep_begin >= keep_end:
-            raise ValueError("metadata contains invalid raw keep boundaries.")
-
-        source_frames = raw_frames[keep_begin:keep_end]
-        source_count = int(source_frames.shape[0])
-        insert_index = int(metadata["insert_index"])
-        if insert_index < 0 or insert_index > source_count:
-            raise ValueError("metadata contains an invalid insertion index.")
-
-        generated_offset = int(metadata["generated_segment_offset"])
-        generated_count = int(metadata["insert_frames"])
-        if generated_offset < 0 or generated_count < 1:
-            raise ValueError("metadata contains an invalid generated frame slice.")
-        if generated_offset + generated_count > segment_count:
-            raise ValueError("metadata points outside the sampled bridge segment.")
-
-        generated_frames = inpainted_frames[
-            generated_offset : generated_offset + generated_count
-        ].to(device=source_frames.device, dtype=source_frames.dtype)
-        restored_frames = torch.cat(
-            (
-                source_frames[:insert_index],
-                generated_frames,
-                source_frames[insert_index:],
-            ),
-            dim=0,
+        raw_frames = image_batch(raw_frames, "raw_frames")
+        inpainted_frames = image_batch(inpainted_frames, "inpainted_frames")
+        layout = load_metadata(metadata, METADATA_FORMAT, "WAN Loop Bridge")
+        check_restore_inputs(
+            raw_frames,
+            layout["input_frame_count"],
+            inpainted_frames,
+            layout["segment_frame_count"],
+            "WAN Loop Bridge",
         )
-        expected_output_count = int(metadata["output_frame_count"])
-        if int(restored_frames.shape[0]) != expected_output_count:
-            raise RuntimeError(
-                "WAN Unloop Bridge produced an unexpected frame count: "
-                f"expected {expected_output_count}, got {restored_frames.shape[0]}."
-            )
 
-        return (restored_frames,)
+        start = layout["generated_segment_offset"]
+        generated = inpainted_frames[start : start + layout["insert_frames"]]
+        kept = raw_frames[layout["keep_begin"] : layout["keep_end"]]
+        return (torch.cat((kept, generated.to(kept))),)
