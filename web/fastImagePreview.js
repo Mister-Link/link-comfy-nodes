@@ -864,11 +864,7 @@ app.registerExtension({
   name: "FastImagePreview.Render",
 
   async nodeCreated(node) {
-    if (
-      node.comfyClass !== "Fast Image Preview" &&
-      node.comfyClass !== "Spritesheet Preview" &&
-      node.comfyClass !== "Load Folder"
-    ) {
+    if (node.comfyClass !== "Load Folder") {
       return;
     }
 

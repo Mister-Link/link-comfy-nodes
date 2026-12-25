@@ -4,9 +4,13 @@ import numpy as np
 import torch
 from PIL import Image
 
-from ..color.apply_palette import NUM_COLORS_OPTIONS, _srgb_u8_to_oklab
-from ..image.pixelate import ImagePixelateNode
-from .node import ConvertToPixelArt
+from .helpers import (
+    NUM_COLORS_OPTIONS,
+    pick_processing_device,
+    resize_pixel_art,
+    resolve_target_size,
+    srgb_u8_to_oklab,
+)
 from .pixel_effect import PixelEffectModule
 
 
@@ -187,7 +191,7 @@ class PixelArtStudioNode:
         is closer by a clear margin.
         """
         n, h, w, _ = block_rgb.shape
-        palette_oklab = _srgb_u8_to_oklab(palette_u8.astype(np.float64))
+        palette_oklab = srgb_u8_to_oklab(palette_u8.astype(np.float64))
         # Same semantics as the block-vote hysteresis: 1.2 * stability.
         # Measured on real footage: static-pixel palette flips drop from
         # ~7.5%/frame (no hysteresis) to ~3%/frame at margin 1.2.
@@ -201,7 +205,7 @@ class PixelArtStudioNode:
         passes = 2 if (loop and margin > 0 and n > 1) else 1
         for _ in range(passes):
             for t in range(n):
-                flat_oklab = _srgb_u8_to_oklab(
+                flat_oklab = srgb_u8_to_oklab(
                     block_rgb[t].reshape(-1, 3).astype(np.float64)
                 )
                 dists = ((flat_oklab[:, None, :] - palette_oklab[None, :, :]) ** 2).sum(
@@ -231,7 +235,7 @@ class PixelArtStudioNode:
         width: int = 0,
         height: int = 0,
     ):
-        process_device = ConvertToPixelArt._pick_processing_device(frames)
+        process_device = pick_processing_device(frames)
         images = frames.detach().to(device=process_device, dtype=torch.float32)
         if images.ndim != 4:
             raise ValueError("Expected frames with shape (N, H, W, C)")
@@ -312,7 +316,7 @@ class PixelArtStudioNode:
         # pixels -- box-downscaling after palettization would re-mix
         # palette entries into unconstrained in-between colors.
         src_h, src_w = images.shape[1], images.shape[2]
-        target = ImagePixelateNode._resolve_target_size((src_w, src_h), width, height)
+        target = resolve_target_size((src_w, src_h), width, height)
         hb, wb = block_rgb.shape[1:3]
         art_w, art_h = min(wb, target[0]), min(hb, target[1])
         hard_edges = edge_style == "hard"
@@ -377,12 +381,12 @@ class PixelArtStudioNode:
         out_rgb = []
         out_alpha = []
         for i in range(block_rgb.shape[0]):
-            img = ImagePixelateNode._resize_pixel_art(
+            img = resize_pixel_art(
                 Image.fromarray(block_rgb[i]), target, Image.BOX
             )
             out_rgb.append(np.asarray(img, dtype=np.float32) / 255.0)
             if has_alpha:
-                a = ImagePixelateNode._resize_pixel_art(
+                a = resize_pixel_art(
                     Image.fromarray(
                         (block_alpha[i] * 255.0).round().clip(0, 255).astype(np.uint8),
                         mode="L",
