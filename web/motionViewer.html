@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<!-- 3D preview for Text to Motion. textToMotion.js shows it in an iframe and posts the motion. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; color: #ccc; background: #16182a; font: 12px monospace; user-select: none; }
+  canvas { flex: 1; min-height: 0; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #text { position: absolute; top: 8px; left: 10px; max-width: 80%; overflow: hidden; color: #778; pointer-events: none; text-overflow: ellipsis; white-space: nowrap; }
+  #controls { display: flex; flex: none; align-items: center; gap: 8px; padding: 6px 10px; background: #1e2030; border-top: 1px solid #2a2d42; }
+  button { padding: 3px 10px; color: #ccc; background: #2a2d42; border: 1px solid #444; border-radius: 3px; font: inherit; cursor: pointer; }
+  button:hover { background: #3a3d52; }
+  button.active { color: #fff; background: #2a52a0; border-color: #5080dd; }
+  input { flex: 1; accent-color: #5080dd; }
+  #position { min-width: 60px; text-align: right; white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="text"></div>
+<div id="controls">
+  <button id="play">▶ Play</button>
+  <button id="stay" title="Keep the character in the middle">⊙ Stay</button>
+  <input id="scrubber" type="range" min="0" value="0">
+  <span id="position">0 / 0</span>
+</div>
+<script type="module">
+const [canvas, text, playButton, stayButton, scrubber, position] =
+  ["canvas", "text", "play", "stay", "scrubber", "position"].map((id) => document.getElementById(id));
+const ctx = canvas.getContext("2d");
+
+// { xyz, num_frames, num_joints, fps, text, bones }, see _preview() in text_to_motion.py
+let motion = null;
+let frame = 0; // with a fraction while playing
+let playing = false;
+let staying = false;
+
+// The point the camera looks at, the size of the character and the height of the floor
+let center = [0, 0, 0];
+let size = 1;
+let floorY = 0;
+const view = { yaw: 0.4, pitch: -0.15, zoom: 1, panX: 0, panY: 0 };
+
+const joint = (frameIndex, index) => {
+  const start = (frameIndex * motion.num_joints + index) * 3;
+  return motion.xyz.slice(start, start + 3);
+};
+const joints = (frameIndex) =>
+  Array.from({ length: motion.num_joints }, (_, index) => joint(frameIndex, index));
+
+/** Turn a direction towards the camera. Returns x to the right, y up and the depth. */
+function rotate([x, y, z]) {
+  const [cosYaw, sinYaw] = [Math.cos(view.yaw), Math.sin(view.yaw)];
+  const [cosPitch, sinPitch] = [Math.cos(view.pitch), Math.sin(view.pitch)];
+  const forward = x * sinYaw + z * cosYaw;
+  return [
+    x * cosYaw - z * sinYaw,
+    y * cosPitch - forward * sinPitch,
+    forward * cosPitch + y * sinPitch,
+  ];
+}
+
+/** Return the canvas position of a point. There is no perspective. */
+function project(point) {
+  const [x, y] = rotate(point.map((value, axis) => (value - center[axis]) / size));
+  const scale = Math.min(canvas.width, canvas.height) * 0.55 * view.zoom;
+  return [
+    canvas.width / 2 + view.panX + x * scale,
+    canvas.height / 2 + view.panY - y * scale,
+  ];
+}
+
+function drawLine(from, to) {
+  ctx.beginPath();
+  ctx.moveTo(...from);
+  ctx.lineTo(...to);
+  ctx.stroke();
+}
+
+function drawDot([x, y], radius, color) {
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, 2 * Math.PI);
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+function drawFloor() {
+  const cell = 0.3 * size;
+  const [cellsX, cellsZ] = [21, 7]; // to each side
+  const point = (x, z) => project([center[0] + x * cell, floorY, center[2] + z * cell]);
+  ctx.strokeStyle = "#252840";
+  ctx.lineWidth = 0.8;
+  for (let x = -cellsX; x <= cellsX; x++) drawLine(point(x, -cellsZ), point(x, cellsZ));
+  for (let z = -cellsZ; z <= cellsZ; z++) drawLine(point(-cellsX, z), point(cellsX, z));
+}
+
+function drawCharacter() {
+  const points = joints(Math.floor(frame)).map(project);
+  ctx.strokeStyle = "#4a70cc";
+  ctx.lineWidth = 2.5;
+  for (const [parent, child] of motion.bones) drawLine(points[parent], points[child]);
+  for (const point of points) drawDot(point, 3.5, "#ccd");
+}
+
+// The axes in the top right corner. Clicking one looks along it.
+const AXIS_LENGTH = 36;
+const AXES_RADIUS = 50;
+const AXES = [
+  { label: "X", direction: [1, 0, 0], color: "#e05555", yaw: -Math.PI / 2, pitch: 0 },
+  { label: "Y", direction: [0, 1, 0], color: "#55c055", yaw: 0, pitch: -Math.PI / 2 },
+  { label: "Z", direction: [0, 0, 1], color: "#5599e0", yaw: 0, pitch: 0 },
+  { direction: [-1, 0, 0], color: "#703030", yaw: Math.PI / 2, pitch: 0 },
+  { direction: [0, -1, 0], color: "#306030", yaw: 0, pitch: Math.PI / 2 },
+  { direction: [0, 0, -1], color: "#304870", yaw: Math.PI, pitch: 0 },
+];
+const axesCenter = () => [canvas.width - AXES_RADIUS - 10, AXES_RADIUS + 10];
+
+function axisEnd({ direction }) {
+  const [x, y] = rotate(direction);
+  const [centerX, centerY] = axesCenter();
+  return [centerX + x * AXIS_LENGTH, centerY - y * AXIS_LENGTH];
+}
+
+function drawAxes() {
+  const middle = axesCenter();
+  const backToFront = AXES.toSorted((a, b) => rotate(a.direction)[2] - rotate(b.direction)[2]);
+  drawDot(middle, AXES_RADIUS, "rgb(22 24 42 / 45%)");
+  for (const axis of backToFront) {
+    ctx.globalAlpha = axis.label ? 0.85 : 0.4;
+    ctx.strokeStyle = axis.color;
+    ctx.lineWidth = axis.label ? 2 : 1.5;
+    drawLine(middle, axisEnd(axis));
+  }
+  ctx.font = "bold 8px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const axis of backToFront) {
+    ctx.globalAlpha = axis.label ? 1 : 0.55;
+    drawDot(axisEnd(axis), axis.label ? 10 : 6, axis.color);
+    ctx.fillStyle = "#fff";
+    if (axis.label) ctx.fillText(axis.label, ...axisEnd(axis));
+  }
+  ctx.globalAlpha = 1;
+  drawDot(middle, 4, "#aaa");
+}
+
+function axisAt({ offsetX, offsetY }) {
+  return AXES.find((axis) => {
+    const [x, y] = axisEnd(axis);
+    return Math.hypot(offsetX - x, offsetY - y) <= (axis.label ? 12 : 8);
+  });
+}
+
+function render() {
+  if (motion && staying) {
+    const [x, , z] = joint(Math.floor(frame), 0);
+    center = [x, center[1], z];
+  }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  drawFloor();
+  if (motion) drawCharacter();
+  drawAxes();
+}
+
+function setFrame(newFrame) {
+  frame = newFrame;
+  scrubber.value = Math.floor(frame);
+  position.textContent = `${Math.floor(frame)} / ${motion.num_frames}`;
+  render();
+}
+
+let playback = 0;
+function setPlaying(isPlaying) {
+  playing = isPlaying && motion !== null;
+  playButton.textContent = playing ? "⏸ Pause" : "▶ Play";
+  cancelAnimationFrame(playback);
+  if (!playing) return;
+  let last = performance.now();
+  const step = (now) => {
+    const passed = Math.max(0, now - last) / 1000;
+    last = now;
+    setFrame((frame + passed * motion.fps) % motion.num_frames);
+    playback = requestAnimationFrame(step);
+  };
+  playback = requestAnimationFrame(step);
+}
+
+/** Look at the first frame and make it fill three quarters of the canvas. */
+function frameCharacter() {
+  const range = (points, axis) => {
+    const values = points.map((point) => point[axis]);
+    return [Math.min(...values), Math.max(...values)];
+  };
+  const points = joints(0);
+  const ranges = [0, 1, 2].map((axis) => range(points, axis));
+  size = Math.max(...ranges.map(([low, high]) => high - low), 0.01);
+  floorY = ranges[1][0];
+  center = [points[0][0], (ranges[1][0] + ranges[1][1]) / 2, points[0][2]];
+
+  Object.assign(view, { zoom: 1, panX: 0, panY: 0 });
+  const [width, height] = [0, 1].map((axis) => {
+    const [low, high] = range(points.map(project), axis);
+    return high - low || 1;
+  });
+  view.zoom = Math.min((canvas.width * 0.75) / width, (canvas.height * 0.75) / height);
+}
+
+let viewAnimation = 0;
+/** Call step(milliseconds since the start) for every frame until it returns false. */
+function animateView(step) {
+  cancelAnimationFrame(viewAnimation);
+  const start = performance.now();
+  const next = (now) => {
+    const goOn = step(Math.max(0, now - start));
+    render();
+    if (goOn) viewAnimation = requestAnimationFrame(next);
+  };
+  viewAnimation = requestAnimationFrame(next);
+}
+
+/** The shortest way from one angle to another. */
+const angleBetween = (from, to) => Math.atan2(Math.sin(to - from), Math.cos(to - from));
+
+function lookAlong(axis) {
+  const isThere = ({ yaw, pitch }) =>
+    Math.abs(angleBetween(view.yaw, yaw)) < 0.05 && Math.abs(view.pitch - pitch) < 0.05;
+  const target = isThere(axis) ? AXES[(AXES.indexOf(axis) + 3) % 6] : axis; // the opposite one
+  const { yaw, pitch } = view;
+  animateView((time) => {
+    const t = Math.min(1, time / 350);
+    const eased = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+    view.yaw = yaw + angleBetween(yaw, target.yaw) * eased;
+    view.pitch = pitch + (target.pitch - pitch) * eased;
+    return t < 1;
+  });
+}
+
+function moveView({ yaw = 0, pitch = 0, panX = 0, panY = 0 }) {
+  view.yaw += yaw;
+  if (pitch) view.pitch = Math.max(-1.4, Math.min(1.4, view.pitch + pitch));
+  view.panX += panX;
+  view.panY += panY;
+}
+
+/** Let the view glide to a stop after dragging. */
+function glide(speed) {
+  animateView(() => {
+    for (const key in speed) speed[key] *= 0.85;
+    moveView(speed);
+    return Object.values(speed).some((value) => Math.abs(value) > 0.0003);
+  });
+}
+
+let drag = null; // { moves, speed } while dragging
+
+canvas.addEventListener("pointerdown", (event) => {
+  const axis = axisAt(event);
+  if (axis) {
+    lookAlong(axis);
+    return;
+  }
+  cancelAnimationFrame(viewAnimation);
+  canvas.setPointerCapture(event.pointerId);
+  drag = { moves: 0, speed: {}, isPan: event.shiftKey };
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (!drag) {
+    canvas.style.cursor = axisAt(event) ? "pointer" : "";
+    return;
+  }
+  drag.moves++;
+  const ease = Math.min(1, drag.moves / 6); // start gently
+  const [x, y] = [event.movementX * ease, event.movementY * ease];
+  drag.speed = drag.isPan ? { panX: x, panY: y } : { yaw: x * 0.007, pitch: -y * 0.007 };
+  moveView(drag.speed);
+  render();
+});
+
+canvas.addEventListener("lostpointercapture", () => {
+  glide(drag.speed);
+  drag = null;
+});
+
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  view.zoom = Math.max(0.2, Math.min(8, view.zoom * (event.deltaY < 0 ? 1.1 : 0.9)));
+  render();
+}, { passive: false });
+
+playButton.addEventListener("click", () => setPlaying(!playing));
+stayButton.addEventListener("click", () => {
+  staying = !staying;
+  stayButton.classList.toggle("active", staying);
+  render();
+});
+scrubber.addEventListener("input", () => motion && setFrame(Number(scrubber.value)));
+
+window.addEventListener("message", ({ origin, data }) => {
+  if (origin !== location.origin || !data.xyz) return;
+  motion = data;
+  text.textContent = motion.text;
+  scrubber.max = motion.num_frames - 1;
+  frameCharacter();
+  setFrame(0);
+  setPlaying(true);
+});
+
+new ResizeObserver(() => {
+  canvas.width = canvas.clientWidth;
+  canvas.height = canvas.clientHeight;
+  render();
+}).observe(canvas);
+</script>
+</body>
+</html>

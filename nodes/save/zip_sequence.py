@@ -122,7 +122,7 @@ class SaveImageSequenceZip:
             "required": {
                 "zip_path": ("STRING", {"default": "output/archive", "multiline": False}),
             },
-            # web/saveImageSequenceZip.js adds the matching input1..input8 sockets.
+            # web/saveToZip.js adds the matching input1..input8 sockets.
             "optional": {
                 f"input{number}_prefix": ("STRING", {"default": ""})
                 for number in range(1, MAX_INPUTS + 1)

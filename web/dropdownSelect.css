@@ -1,0 +1,79 @@
+.lc-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 2px 0;
+  box-sizing: border-box;
+  font: 12px/1.5 "IBM Plex Sans", "Segoe UI", sans-serif;
+}
+
+.lc-options-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lc-options-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lc-options-field {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  overflow: hidden;
+  box-sizing: border-box;
+  color: #e6e6e6;
+  background: rgb(255 255 255 / 6%);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 4px;
+  font: inherit;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  user-select: none;
+  white-space: nowrap;
+}
+
+input.lc-options-field {
+  cursor: text;
+  user-select: auto;
+}
+
+.lc-selected .lc-options-field {
+  color: #eafff1;
+  background: rgb(90 200 130 / 16%);
+  border-color: rgb(90 200 130 / 60%);
+}
+
+.lc-options-remove {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: #e6a6a6;
+  background: rgb(255 255 255 / 6%);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.lc-options-remove:hover {
+  background: rgb(255 80 80 / 20%);
+}
+
+.lc-options-add {
+  padding: 3px 6px;
+  color: #9a9a9a;
+  background: transparent;
+  border: 1px dashed rgb(255 255 255 / 20%);
+  border-radius: 4px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.lc-options-add:hover {
+  color: #e6e6e6;
+  border-color: rgb(255 255 255 / 40%);
+}

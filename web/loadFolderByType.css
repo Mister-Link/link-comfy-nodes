@@ -1,0 +1,116 @@
+.lc-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  height: 100%;
+  padding: 0 5px;
+  box-sizing: border-box;
+  font: 14px Arial, sans-serif;
+}
+
+.lc-folder-field {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  padding: 0 9px;
+  box-sizing: border-box;
+  color: var(--descrip-text, #999);
+  background: var(--comfy-input-bg, #3b3b3b);
+  border: 1px solid var(--border-color, #686868);
+  border-radius: 11px;
+  white-space: nowrap;
+}
+
+.lc-folder-field:focus-within {
+  background: #414646;
+  border-color: #9aaeb2;
+}
+
+.lc-folder-field:has(input:focus)::after {
+  width: 14px;
+  margin-right: -4px;
+  color: #eee;
+  background: #68777a;
+  border-radius: 7px;
+  content: "↵";
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.lc-folder-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--input-text, #ddd);
+  text-align: right;
+  text-overflow: ellipsis;
+}
+
+input.lc-folder-value {
+  padding: 0;
+  background: none;
+  border: none;
+  outline: none;
+  font: inherit;
+  appearance: textfield;
+}
+
+.lc-folder-menu {
+  position: fixed;
+  z-index: 100000;
+  width: max-content;
+  max-width: min(420px, 100vw - 16px);
+  max-height: 280px;
+  padding: 3px 0;
+  box-sizing: border-box;
+  overflow-y: auto;
+  color: var(--input-text, #cbd0dc);
+  background: var(--comfy-menu-bg, #30343f);
+  border: 1px solid var(--border-color, #5f6875);
+  border-radius: 3px;
+  box-shadow: 0 5px 16px rgb(0 0 0 / 45%);
+  font: 14px Arial, sans-serif;
+}
+
+.lc-folder-menu div {
+  min-height: 28px;
+  padding: 6px 15px;
+  box-sizing: border-box;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.lc-folder-menu .lc-selected {
+  background: var(--interface-panel-selected-surface, #465a85);
+}
+
+.lc-folder-menu div:hover {
+  background: var(--interface-panel-hover-surface, #53627f);
+}
+
+.lc-folder-preview {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  margin-top: 8px;
+}
+
+.lc-folder-preview img {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.lc-folder-status {
+  flex: none;
+  height: 18px;
+  color: #999;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
