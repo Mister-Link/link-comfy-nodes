@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import torch
 
-
 from .sequence import is_wan_length
 
 # Looped batches repeat this many frames from the other side of the seam at each end.

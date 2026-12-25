@@ -12,11 +12,10 @@ import json
 import re
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
-
 import comfy.model_management as mm
 import folder_paths
+import torch
+import torch.nn.functional as F
 from comfy.utils import ProgressBar
 
 TILE_SIZES = (1024, 768, 640, 512, 384, 256)
@@ -68,7 +67,10 @@ def _final_size(
 def _tile_sizes(choice: str) -> list[int]:
     """List the tile sizes to try: the chosen one, then smaller ones if memory runs out."""
     if choice == "auto":
-        free_gib = torch.cuda.mem_get_info()[0] / 1024**3
+        try:
+            free_gib = torch.cuda.mem_get_info()[0] / 1024**3
+        except RuntimeError:  # not every driver reports it
+            free_gib = 20
         limits = ((10, 256), (18, 384), (28, 512))
         first = next((size for limit, size in limits if free_gib < limit), 640)
     else:

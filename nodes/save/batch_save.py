@@ -4,9 +4,8 @@ import os
 import re
 import zipfile
 
-import torch
-
 import folder_paths
+import torch
 from comfy.utils import ProgressBar
 from comfy_execution.utils import get_executing_context
 

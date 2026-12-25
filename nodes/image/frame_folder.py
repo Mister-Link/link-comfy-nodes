@@ -5,14 +5,13 @@ import hashlib
 import html
 import os
 
+import folder_paths
 import numpy as np
 import torch
 from aiohttp import web
-from PIL import Image, ImageOps
-
-import folder_paths
 from comfy.k_diffusion.utils import FolderOfImages
 from comfy.utils import ProgressBar
+from PIL import Image, ImageOps
 from server import PromptServer
 
 

@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-import torch
-
 import comfy.model_base
 import comfy.model_management as model_management
 import comfy.sd
 import comfy.utils
 import folder_paths
+import torch
 
 FP8_OPTIONS = {
     "fp8_e4m3fn": {"dtype": torch.float8_e4m3fn},

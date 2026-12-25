@@ -6,7 +6,10 @@ import cv2
 import numpy as np
 import torch
 
-from ...utils import corner_pixels, image_batch
+from ...utils import check_option, corner_pixels, image_batch
+
+MATCH_AXES = ["Height (Y)", "Width (X)"]
+SCALING_MODES = ["Precise", "Proportional"]
 
 CANVAS_PADDING = 8
 MAX_EDGE_POINTS = 20000
@@ -214,14 +217,14 @@ class AlignFramesToRootNode:
                     },
                 ),
                 "match_axis": (
-                    ["Height (Y)", "Width (X)"],
+                    MATCH_AXES,
                     {
                         "default": "Height (Y)",
                         "tooltip": "In proportional mode, this dimension determines the shared scale. Height (Y) anchors their top edges and centers them on X; Width (X) anchors their left edges and centers them on Y.",
                     },
                 ),
                 "scaling_mode": (
-                    ["Precise", "Proportional"],
+                    SCALING_MODES,
                     {
                         "default": "Precise",
                         "tooltip": "Precise scales X and Y independently to match the root subject bounds. Proportional applies the selected match-axis scale to both dimensions to preserve the frame's aspect ratio.",
@@ -237,6 +240,8 @@ class AlignFramesToRootNode:
         match_axis: str = "Height (Y)",
         scaling_mode: str = "Precise",
     ):
+        check_option(match_axis, "match_axis", MATCH_AXES)
+        check_option(scaling_mode, "scaling_mode", SCALING_MODES)
         root_batch = image_batch(root_frame, "root_frame")
         frames = image_batch(frames, "frames")
         for name, batch in (("root_frame", root_batch), ("frames", frames)):

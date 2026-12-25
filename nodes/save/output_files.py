@@ -9,10 +9,9 @@ from io import BytesIO
 from itertools import count
 from urllib.parse import quote
 
+import folder_paths
 import numpy as np
 from PIL import Image
-
-import folder_paths
 
 IMAGE_FORMATS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}
 

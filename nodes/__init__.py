@@ -1,6 +1,10 @@
 """Node implementations grouped by domain."""
 
-from .color import AnimationMatchShadeColorNode, ColorParserNode, MatchColorsToReferenceNode
+from .color import (
+    AnimationMatchShadeColorNode,
+    ColorParserNode,
+    MatchColorsToReferenceNode,
+)
 from .image import (
     AlignFramesToRootNode,
     AlignSubjectPoseNode,

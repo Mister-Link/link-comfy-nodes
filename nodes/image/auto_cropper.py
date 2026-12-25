@@ -8,9 +8,22 @@ import cv2
 import numpy as np
 import torch
 
-from ...utils import corner_pixels, parse_hex_color
+from ...utils import check_option, corner_pixels, parse_hex_color
 
 Box = tuple[int, int, int, int]  # left, top, right, bottom
+
+METHODS = ["bg_sub", "shared_bg_sub", "trim_bars"]
+# Names that older workflows may still contain
+RENAMED_METHODS = {
+    "background_subtraction": "bg_sub",
+    "sequence_bg_sub": "shared_bg_sub",
+    "temporal_bg_sub": "shared_bg_sub",
+    "shared_background": "shared_bg_sub",
+    "letterbox": "trim_bars",
+    "pillarbox": "trim_bars",
+    "trim": "trim_bars",
+    "bars": "trim_bars",
+}
 
 
 def _mask_box(mask: np.ndarray, min_pixels: int = 1) -> Box | None:
@@ -94,10 +107,8 @@ def _find_content(frames: np.ndarray, method: str, sensitivity: float) -> Box:
     elif method == "shared_bg_sub":
         background = _corner_color(frames)
         boxes = [_box_by_shared_background(frame, background, sensitivity) for frame in frames]
-    elif method == "trim_bars":
-        boxes = [_box_inside_bars(frame, sensitivity) for frame in frames]
     else:
-        raise ValueError(f"Unknown method: {method}")
+        boxes = [_box_inside_bars(frame, sensitivity) for frame in frames]
 
     boxes = [box for box in boxes if box is not None]
     if not boxes:
@@ -199,7 +210,7 @@ class AutoCropperNode:
         return {
             "required": {
                 "frames": ("IMAGE",),
-                "method": (["bg_sub", "shared_bg_sub", "trim_bars"], {"default": "bg_sub"}),
+                "method": (METHODS, {"default": "bg_sub"}),
                 "sensitivity": (
                     "FLOAT",
                     {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05},
@@ -251,6 +262,8 @@ class AutoCropperNode:
         pad_edge_pixel: bool = False,
         alpha: torch.Tensor | None = None,
     ):
+        method = RENAMED_METHODS.get(method, method)
+        check_option(method, "method", METHODS)
         images = frames.cpu().numpy()
         if images.ndim != 4:
             raise ValueError(f"Expected frames with shape (N, H, W, C), got {images.shape}")

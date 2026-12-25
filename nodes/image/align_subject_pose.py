@@ -5,9 +5,17 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 import torch
+
 from nodes import MAX_RESOLUTION
 
-from .body_joints import Body, character_body, load_detector, scale_between, skeleton_body
+from ...utils import check_option
+from .body_joints import (
+    Body,
+    character_body,
+    load_detector,
+    scale_between,
+    skeleton_body,
+)
 
 INTERPOLATION = {
     "nearest-exact": cv2.INTER_NEAREST,
@@ -16,6 +24,7 @@ INTERPOLATION = {
     "bicubic": cv2.INTER_CUBIC,
     "lanczos": cv2.INTER_LANCZOS4,
 }
+PROPORTION_MODES = ["pad_edge_pixel"]
 SKELETON_BACKGROUND = 20  # skeleton renders have a background at most this bright (0-255)
 
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1, including the last pixel
@@ -230,7 +239,7 @@ class AlignSubjectPoseNode:
                     {"default": "bilinear"},
                 ),
                 "keep_proportion": (
-                    ["pad_edge_pixel"],
+                    PROPORTION_MODES,
                     {"default": "pad_edge_pixel"},
                 ),
                 "divisible_by": (
@@ -271,6 +280,7 @@ class AlignSubjectPoseNode:
         format: str,
         pad_factor: float,
     ):
+        check_option(keep_proportion, "keep_proportion", PROPORTION_MODES)
         source_size = (pose_imgs.shape[2], pose_imgs.shape[1])
         size = _wan_size(width, height) if format == "wan" else source_size
         interpolation = INTERPOLATION[upscale_method]

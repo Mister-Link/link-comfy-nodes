@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from ...utils import image_batch
+from ...utils import check_option, image_batch
 from .sequence import (
     check_restore_inputs,
     dump_metadata,
@@ -21,6 +21,7 @@ METADATA_FORMAT = "link-comfy-nodes/wan-connect-v2"
 
 # Caps repeat the start and end images. Four of them keep the sequence 1 + 4n long.
 CAP_FRAMES = 4
+PREFERENCES = ["same frame count", "add frames"]
 
 
 def _split_evenly(amount: int, parts: int) -> list[int]:
@@ -193,7 +194,7 @@ class WANConnectFrames:
                     },
                 ),
                 "preference": (
-                    ["same frame count", "add frames"],
+                    PREFERENCES,
                     {
                         "default": "same frame count",
                         "tooltip": "Keep the requested core frame count when possible, or always round it up by adding frames.",
@@ -240,6 +241,7 @@ class WANConnectFrames:
         start_frame: torch.Tensor | None = None,
         end_frame: torch.Tensor | None = None,
     ):
+        check_option(preference, "preference", PREFERENCES)
         section_1 = image_batch(section_1_frames, "section_1_frames")
         section_2 = start = end = loop_frames = None
         if loop:

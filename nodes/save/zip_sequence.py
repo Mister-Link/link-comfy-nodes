@@ -5,10 +5,9 @@ import os
 import zipfile
 from collections.abc import Iterator
 
+import folder_paths
 import numpy as np
 import torch
-
-import folder_paths
 
 from .output_files import (
     IMAGE_FORMATS,

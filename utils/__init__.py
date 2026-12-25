@@ -2,5 +2,6 @@
 
 from .color import parse_color_value, parse_hex_color
 from .images import corner_pixels, image_batch
+from .options import check_option
 
-__all__ = ["corner_pixels", "image_batch", "parse_color_value", "parse_hex_color"]
+__all__ = ["check_option", "corner_pixels", "image_batch", "parse_color_value", "parse_hex_color"]
