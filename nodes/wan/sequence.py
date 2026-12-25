@@ -22,22 +22,6 @@ def previous_wan_length(count: int) -> int:
     return count - (count - 1) % 4
 
 
-def image_batch(frames: torch.Tensor, name: str) -> torch.Tensor:
-    """Check an IMAGE input and return it as (frames, height, width, channels)."""
-    if not isinstance(frames, torch.Tensor):
-        raise ValueError(f"{name} must be an IMAGE tensor.")
-    if frames.ndim == 3:
-        frames = frames.unsqueeze(0)
-    if frames.ndim != 4:
-        raise ValueError(
-            f"{name} must have shape (frames, height, width, channels); "
-            f"received {tuple(frames.shape)}."
-        )
-    if len(frames) == 0:
-        raise ValueError(f"{name} must contain at least one frame.")
-    return frames
-
-
 def white_frames(count: int, like: torch.Tensor) -> torch.Tensor:
     return like.new_ones((count, *like.shape[1:]))
 

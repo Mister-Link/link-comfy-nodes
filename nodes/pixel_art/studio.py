@@ -1,47 +1,136 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import torch
 from PIL import Image
 
+from .block_reduction import reduce_to_blocks
 from .helpers import (
-    NUM_COLORS_OPTIONS,
+    enlarge_pixel_art,
     pick_processing_device,
-    resize_pixel_art,
     resolve_target_size,
-    srgb_u8_to_oklab,
+    srgb_to_oklab,
 )
-from .pixel_effect import PixelEffectModule
+
+
+def _frame_order(count: int, loop: bool) -> Iterator[int]:
+    """Order in which to process frames when each one depends on the one before it.
+
+    A loop runs twice, and the second run replaces the first one's results. Its first
+    frame then continues from the last, so there is no jump where the loop wraps around.
+    """
+    if loop and count > 1:
+        yield from range(count)
+    yield from range(count)
+
+
+def _to_u8(alpha: np.ndarray) -> np.ndarray:
+    return (alpha * 255.0).round().clip(0, 255).astype(np.uint8)
+
+
+def _reduce_frames(
+    images: torch.Tensor,
+    pixel_size: int,
+    kernel_size: int,
+    alpha_threshold: float,
+    stability: float,
+    loop: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reduce (N, H, W, C) images to 8-bit block colors and block alphas."""
+    count = len(images)
+    colors, alphas = [None] * count, [None] * count
+    previous = None
+    for index in _frame_order(count, loop):
+        rgb = images[index, ..., :3].permute(2, 0, 1) * 255.0
+        alpha = images[index, ..., 3] if images.shape[-1] == 4 else torch.ones_like(rgb[0])
+        color, block_alpha, state = reduce_to_blocks(
+            rgb, alpha, pixel_size, kernel_size, alpha_threshold, stability, previous
+        )
+        colors[index], alphas[index] = color.cpu().numpy(), block_alpha.cpu().numpy()
+        if stability > 0:
+            previous = state
+    return np.stack(colors), np.stack(alphas)
+
+
+def _shrink(
+    colors: np.ndarray, alphas: np.ndarray, size: tuple[int, int], resample
+) -> tuple[np.ndarray, np.ndarray]:
+    def resize(frame: np.ndarray) -> np.ndarray:
+        return np.asarray(Image.fromarray(frame).resize(size, resample))
+
+    return (
+        np.stack([resize(color) for color in colors]),
+        np.stack([resize(_to_u8(alpha)).astype(np.float32) / 255.0 for alpha in alphas]),
+    )
+
+
+def _make_opaque_or_clear(alphas: np.ndarray, stability: float, loop: bool) -> np.ndarray:
+    """Snap alpha to 0 or 1.
+
+    Edge pixels hover around the threshold, so a pixel only changes state once its alpha
+    has moved clearly past it. Otherwise still silhouettes would pulse.
+    """
+    margin = 0.2 * stability
+    result = np.empty_like(alphas)
+    opaque = None
+    for index in _frame_order(len(alphas), loop):
+        threshold = 0.5 if opaque is None else np.where(opaque, 0.5 - margin, 0.5 + margin)
+        opaque = alphas[index] >= threshold
+        result[index] = opaque
+    return result
+
+
+def _fit_palette(colors: np.ndarray, alphas: np.ndarray, size: int) -> np.ndarray:
+    """Fit one palette to the visible pixels of all frames, so it can't change between them."""
+    from sklearn.cluster import KMeans
+
+    visible = alphas > 0.5
+    samples = np.unique(colors[visible] if visible.any() else colors.reshape(-1, 3), axis=0)
+    kmeans = KMeans(
+        n_clusters=min(size, len(samples)), max_iter=100, tol=1e-3, random_state=42, n_init="auto"
+    )
+    return kmeans.fit(samples).cluster_centers_.round().clip(0, 255).astype(np.uint8)
+
+
+def _apply_palette(
+    colors: np.ndarray, palette: np.ndarray, stability: float, loop: bool
+) -> np.ndarray:
+    """Replace every color with the closest palette entry.
+
+    A still pixel's color drifts a little and can cross the midpoint between two entries,
+    so a pixel keeps its entry until another one is clearly closer. On real footage that
+    cut the still pixels that changed per frame from about 7.5% to 3%.
+    """
+    palette_lab = srgb_to_oklab(palette)
+    result = np.empty_like(colors)
+    entries = None
+    for index in _frame_order(len(colors), loop):
+        lab = srgb_to_oklab(colors[index].reshape(-1, 3))
+        distances = ((lab[:, None] - palette_lab[None]) ** 2).sum(axis=2)
+        closest = distances.argmin(axis=1)
+        if entries is not None and stability > 0:
+            rows = np.arange(len(closest))
+            limit = distances[rows, closest] * (1.0 + 1.2 * stability) + 1e-12
+            closest = np.where(distances[rows, entries] <= limit, entries, closest)
+        entries = closest
+        result[index] = palette[entries].reshape(colors[index].shape)
+    return result
 
 
 class PixelArtStudioNode:
-    """One-stop pixel art: block reduction + palette + resize.
+    """Turn frames into pixel art: reduce to blocks, limit the palette, resize.
 
-    Combines the three formerly separate stages:
-
-    - Convert to Pixel Art's chunky block look (per-block winner-take-all
-      color-family vote, kernel_size overlap, temporal hysteresis).
-    - Palettize's global palette constraint, but fit once across ALL frames
-      (k-means on the reduced block colors), so the palette cannot flicker
-      frame to frame. Palette assignment additionally gets per-pixel
-      temporal hysteresis: a pixel keeps its previous palette entry unless
-      the new frame's color is clearly closer to a different one, which
-      stops static details from popping a pixel thicker/thinner when their
-      color drifts across a palette boundary.
-    - Pixelate's size handling: optional width/height output resize using
-      nearest-to-integer-multiple + box down, which keeps the pixel grid
-      uniform at fractional scales.
-
-    Alpha convention: embedded 4th channel in, weights votes/coverage,
-    embedded 4th channel out (graded by alpha_threshold).
+    Frames may carry alpha as a fourth channel, and then the output does too. For videos,
+    every step holds on to the previous frame's choice until something clearly changed
+    (see stability), because small flips between frames show up as flicker.
     """
 
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("pixel_art",)
     FUNCTION = "generate"
     CATEGORY = "image/transform"
-
-    _model = None
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -67,9 +156,9 @@ class PixelArtStudioNode:
                     },
                 ),
                 "num_colors": (
-                    NUM_COLORS_OPTIONS,
+                    ("256", "128", "64", "48"),
                     {
-                        "default": NUM_COLORS_OPTIONS[0],
+                        "default": "256",
                         "tooltip": (
                             "Global palette size, fit once across all frames on the "
                             "reduced blocks (no per-frame palette flicker)."
@@ -147,81 +236,6 @@ class PixelArtStudioNode:
             },
         }
 
-    @classmethod
-    def _get_model(cls) -> PixelEffectModule:
-        if cls._model is None:
-            cls._model = PixelEffectModule()
-            cls._model.eval()
-        return cls._model
-
-    @staticmethod
-    def _fit_global_palette(
-        block_rgb: np.ndarray, block_alpha: np.ndarray, num_colors: int
-    ) -> np.ndarray:
-        """K-means palette over the visible reduced blocks of all frames."""
-        from sklearn.cluster import KMeans
-
-        pixels = block_rgb.reshape(-1, 3)
-        visible = block_alpha.reshape(-1) > 0.5
-        fit = pixels[visible] if visible.any() else pixels
-        # Blocks are already area averages; deduplicating keeps k-means fast
-        # on large batches without changing what it sees materially.
-        fit = np.unique(fit, axis=0)
-        k = min(num_colors, len(fit))
-        kmeans = KMeans(n_clusters=k, max_iter=100, tol=1e-3, random_state=42, n_init="auto")
-        kmeans.fit(fit)
-        return kmeans.cluster_centers_.round().clip(0, 255).astype(np.uint8)
-
-    @staticmethod
-    def _apply_palette_sequence(
-        block_rgb: np.ndarray,
-        palette_u8: np.ndarray,
-        stability: float,
-        loop: bool,
-    ) -> np.ndarray:
-        """Snap every frame's art pixels to the palette (oklab nearest),
-        with per-pixel temporal hysteresis on the palette index.
-
-        Even with the block vote stabilized upstream, the fractional
-        box-reduce to the final art grid mixes slightly-drifting neighbor
-        blocks, so a static pixel's color can wander across the midpoint
-        between two palette entries -- the nearest entry then flips frame
-        to frame, which reads as details popping a pixel thicker/thinner.
-        Hysteresis: keep the previous frame's entry unless a different one
-        is closer by a clear margin.
-        """
-        n, h, w, _ = block_rgb.shape
-        palette_oklab = srgb_u8_to_oklab(palette_u8.astype(np.float64))
-        # Same semantics as the block-vote hysteresis: 1.2 * stability.
-        # Measured on real footage: static-pixel palette flips drop from
-        # ~7.5%/frame (no hysteresis) to ~3%/frame at margin 1.2.
-        margin = 1.2 * stability
-        eps = 1e-12
-
-        prev_idx = None
-        out = np.empty_like(block_rgb)
-        # Loop mode: first pass only warms up prev_idx so frame 1 of the
-        # kept pass continues from frame N -- no palette snap at the wrap.
-        passes = 2 if (loop and margin > 0 and n > 1) else 1
-        for _ in range(passes):
-            for t in range(n):
-                flat_oklab = srgb_u8_to_oklab(
-                    block_rgb[t].reshape(-1, 3).astype(np.float64)
-                )
-                dists = ((flat_oklab[:, None, :] - palette_oklab[None, :, :]) ** 2).sum(
-                    axis=2
-                )
-                cand = dists.argmin(axis=1)
-                if prev_idx is not None and margin > 0:
-                    rows = np.arange(len(cand))
-                    cand_d = dists[rows, cand]
-                    inc_d = dists[rows, prev_idx]
-                    keep = inc_d <= cand_d * (1.0 + margin) + eps
-                    cand = np.where(keep, prev_idx, cand)
-                prev_idx = cand
-                out[t] = palette_u8[cand].reshape(h, w, 3)
-        return out
-
     def generate(
         self,
         frames: torch.Tensor,
@@ -235,175 +249,41 @@ class PixelArtStudioNode:
         width: int = 0,
         height: int = 0,
     ):
-        process_device = pick_processing_device(frames)
-        images = frames.detach().to(device=process_device, dtype=torch.float32)
-        if images.ndim != 4:
+        if frames.ndim != 4:
             raise ValueError("Expected frames with shape (N, H, W, C)")
-        if images.numel():
-            if float(images.max()) > 2.0:
-                images = images / 255.0
-            images = images.clamp(0.0, 1.0)
-
+        images = frames.detach().to(device=pick_processing_device(frames), dtype=torch.float32)
+        if images.max() > 2.0:
+            images = images / 255.0
+        images = images.clamp(0.0, 1.0)
         has_alpha = images.shape[-1] == 4
-        rgb = images[..., :3].permute(0, 3, 1, 2) * 255.0  # (N, 3, H, W)
-        if has_alpha:
-            alpha_norm = images[..., 3].unsqueeze(1)
-        else:
-            alpha_norm = torch.ones_like(rgb[:, :1])
-
-        num_colors_int = int(num_colors)
-        model = self._get_model()
-        use_stabilize = images.shape[0] > 1 and stability > 0.0
-        hysteresis_margin = 1.2 * stability if use_stabilize else 0.0
-        area_share_band = 0.2 * stability if use_stabilize else 0.0
-        vote_state = None
-        prev_argmax = None
-        prev_reliable = None
-
-        # With loop enabled, a first hidden pass only warms up the
-        # hysteresis state; outputs are kept from the second pass, whose
-        # frame 1 then continues seamlessly from frame N.
-        loop_state = loop and use_stabilize and images.shape[0] > 1
-        block_rgbs = []
-        block_alphas = []
-        with torch.no_grad():
-            for pass_idx in range(2 if loop_state else 1):
-                final_pass = pass_idx == (1 if loop_state else 0)
-                block_rgbs = []
-                block_alphas = []
-                for idx in range(images.shape[0]):
-                    result_rgb, result_alpha, vote_state, prev_argmax, prev_reliable = model(
-                        rgb[idx : idx + 1],
-                        alpha_norm[idx : idx + 1] * 255.0,
-                        param_num_bins=32,
-                        param_kernel_size=kernel_size,
-                        param_pixel_size=pixel_size,
-                        alpha_threshold=alpha_threshold,
-                        vote_state=vote_state if use_stabilize else None,
-                        prev_argmax=prev_argmax if use_stabilize else None,
-                        hysteresis_margin=hysteresis_margin,
-                        prev_reliable=prev_reliable if use_stabilize else None,
-                        area_share_band=area_share_band,
-                    )
-                    if not final_pass:
-                        continue
-                    # The module upsamples by pixel_size; every block is
-                    # uniform, so sampling the top-left pixel of each block
-                    # recovers the true block grid.
-                    block_rgbs.append(
-                        result_rgb[0, :, ::pixel_size, ::pixel_size]
-                        .permute(1, 2, 0)
-                        .clamp(0, 255)
-                        .round()
-                        .to(torch.uint8)
-                        .cpu()
-                        .numpy()
-                    )
-                    block_alphas.append(
-                        (result_alpha[0, 0, ::pixel_size, ::pixel_size] / 255.0)
-                        .clamp(0, 1)
-                        .cpu()
-                        .numpy()
-                    )
-
-        block_rgb = np.stack(block_rgbs)  # (N, hb, wb, 3) u8
-        block_alpha = np.stack(block_alphas)  # (N, hb, wb) float
-
-        # The final art grid is the smaller of the block grid and the
-        # requested output size. If the target is smaller (e.g. sprite-size
-        # output like 97x170 from a pixel_size-5 grid), reduce the grid
-        # FIRST so the palette stage below constrains the actual final
-        # pixels -- box-downscaling after palettization would re-mix
-        # palette entries into unconstrained in-between colors.
-        src_h, src_w = images.shape[1], images.shape[2]
-        target = resolve_target_size((src_w, src_h), width, height)
-        hb, wb = block_rgb.shape[1:3]
-        art_w, art_h = min(wb, target[0]), min(hb, target[1])
         hard_edges = edge_style == "hard"
-        # hard: nearest sampling -- every art pixel is a real block color,
-        # no antialiased in-between colors along contours. soft: area
-        # average (smoother, but edges blend).
-        reduce_filter = Image.NEAREST if hard_edges else Image.BOX
-        if (art_w, art_h) != (wb, hb):
-            reduced_rgb = []
-            reduced_alpha = []
-            for i in range(block_rgb.shape[0]):
-                reduced_rgb.append(
-                    np.asarray(
-                        Image.fromarray(block_rgb[i]).resize(
-                            (art_w, art_h), reduce_filter
-                        )
-                    )
-                )
-                reduced_alpha.append(
-                    np.asarray(
-                        Image.fromarray(
-                            (block_alpha[i] * 255.0).round().clip(0, 255).astype(np.uint8),
-                            mode="L",
-                        ).resize((art_w, art_h), reduce_filter),
-                        dtype=np.float32,
-                    )
-                    / 255.0
-                )
-            block_rgb = np.stack(reduced_rgb)
-            block_alpha = np.stack(reduced_alpha)
+        loop = loop and stability > 0
+
+        colors, alphas = _reduce_frames(
+            images, pixel_size, kernel_size, alpha_threshold, stability, loop
+        )
+
+        # If the output is smaller than the block grid, shrink before choosing the palette.
+        # Shrinking afterwards would mix palette colors into new ones.
+        target = resolve_target_size((images.shape[2], images.shape[1]), width, height)
+        rows, columns = colors.shape[1:3]
+        art_size = (min(columns, target[0]), min(rows, target[1]))
+        if art_size != (columns, rows):
+            resample = Image.NEAREST if hard_edges else Image.BOX
+            colors, alphas = _shrink(colors, alphas, art_size, resample)
 
         if hard_edges:
-            # Sprite-style binary alpha: an art pixel is either there or it
-            # isn't, matching hand-drawn assets' solid silhouettes. The
-            # threshold has temporal hysteresis (Schmitt trigger): a naive
-            # >= 0.5 cut flips edge pixels opaque/transparent every time
-            # their graded coverage drifts across the midpoint, which reads
-            # as silhouettes pulsing thicker/thinner on static content. An
-            # opaque pixel stays opaque until coverage clearly drops; a
-            # transparent one stays until it clearly rises.
-            band = 0.2 * stability
-            binarized = np.empty_like(block_alpha)
-            prev_state = None
-            # Loop mode: warm-up pass seeds the trigger state so the
-            # last-to-first wrap carries no snap.
-            passes = 2 if (loop and band > 0 and block_alpha.shape[0] > 1) else 1
-            for _ in range(passes):
-                for t in range(block_alpha.shape[0]):
-                    a = block_alpha[t]
-                    if prev_state is None or band <= 0:
-                        state = a >= 0.5
-                    else:
-                        state = np.where(prev_state, a >= 0.5 - band, a >= 0.5 + band)
-                    binarized[t] = state
-                    prev_state = state
-            block_alpha = binarized.astype(np.float32)
+            alphas = _make_opaque_or_clear(alphas, stability, loop)
+        palette = _fit_palette(colors, alphas, int(num_colors))
+        colors = _apply_palette(colors, palette, stability, loop)
 
-        palette = self._fit_global_palette(block_rgb, block_alpha, num_colors_int)
-        block_rgb = self._apply_palette_sequence(block_rgb, palette, stability, loop)
-
-        # Resize the art grid to the output size (default: input frame size).
-        out_rgb = []
-        out_alpha = []
-        for i in range(block_rgb.shape[0]):
-            img = resize_pixel_art(
-                Image.fromarray(block_rgb[i]), target, Image.BOX
-            )
-            out_rgb.append(np.asarray(img, dtype=np.float32) / 255.0)
-            if has_alpha:
-                a = resize_pixel_art(
-                    Image.fromarray(
-                        (block_alpha[i] * 255.0).round().clip(0, 255).astype(np.uint8),
-                        mode="L",
-                    ),
-                    target,
-                    Image.BOX,
-                )
-                a_np = np.asarray(a, dtype=np.float32) / 255.0
-                if hard_edges:
-                    # A fractional-scale resize can reintroduce partial
-                    # alpha at edges; snap it back to binary.
-                    a_np = (a_np >= 0.5).astype(np.float32)
-                out_alpha.append(a_np)
-
-        result = torch.from_numpy(np.stack(out_rgb))
+        output = np.stack([enlarge_pixel_art(color, target) for color in colors])
+        output = output.astype(np.float32) / 255.0
         if has_alpha:
-            result = torch.cat(
-                [result, torch.from_numpy(np.stack(out_alpha)).unsqueeze(-1)], dim=-1
-            )
-        return (result.clamp(0.0, 1.0),)
+            alpha = np.stack([enlarge_pixel_art(_to_u8(alpha), target) for alpha in alphas])
+            alpha = alpha.astype(np.float32) / 255.0
+            if hard_edges:
+                # Enlarging by a fraction blends the edges again.
+                alpha = (alpha >= 0.5).astype(np.float32)
+            output = np.concatenate([output, alpha[..., None]], axis=-1)
+        return (torch.from_numpy(output),)

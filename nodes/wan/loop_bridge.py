@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import torch
 
+from ...utils import image_batch
 from .sequence import (
     check_restore_inputs,
     dump_metadata,
     frame_mask,
-    image_batch,
     load_metadata,
     white_frames,
 )

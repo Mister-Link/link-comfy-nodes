@@ -6,177 +6,63 @@ import cv2
 import numpy as np
 import torch
 
-ALIGN_PADDING_PX = 8
-ALIGN_REFINEMENT_POINTS = 20000
+from ...utils import corner_pixels, image_batch
+
+CANVAS_PADDING = 8
+MAX_EDGE_POINTS = 20000
+
+# Refining only corrects small registration errors. A worse starting score means the
+# first frame is in a different pose than the root, which scaling must not try to fit.
+MAX_REFINABLE_SCORE = 12.0
+# (scale step, offset step) of each refinement pass
+REFINEMENT_STEPS = ((0.01, 2.0), (0.003, 0.5), (0.001, 0.15), (0.0003, 0.05))
+MAX_ROUNDS_PER_STEP = 8
 
 
-def _as_image_batch(frames: torch.Tensor, name: str) -> torch.Tensor:
-    if not isinstance(frames, torch.Tensor):
-        raise ValueError(f"{name} must be an IMAGE tensor.")
-
-    if frames.ndim == 3:
-        frames = frames.unsqueeze(0)
-    if frames.ndim != 4:
-        raise ValueError(
-            f"{name} must have shape (frames, height, width, channels); "
-            f"received {tuple(frames.shape)}."
-        )
-    if frames.shape[0] < 1:
-        raise ValueError(f"{name} must contain at least one frame.")
-    if frames.shape[-1] < 3:
-        raise ValueError(f"{name} must have at least three image channels.")
-    return frames
-
-
-def _corner_background(frame: np.ndarray) -> np.ndarray:
-    height, width = frame.shape[:2]
-    corner_size = max(2, int(min(height, width) * 0.05))
-    corners = np.concatenate(
-        (
-            frame[:corner_size, :corner_size, :3].reshape(-1, 3),
-            frame[:corner_size, -corner_size:, :3].reshape(-1, 3),
-            frame[-corner_size:, :corner_size, :3].reshape(-1, 3),
-            frame[-corner_size:, -corner_size:, :3].reshape(-1, 3),
-        ),
-        axis=0,
-    )
-    return np.median(corners, axis=0).astype(np.float32)
-
-
-def _warp_border_value(frame: np.ndarray) -> list[float]:
-    """Return a border color that preserves transparent image backgrounds."""
+def _subject_mask(frame: np.ndarray) -> np.ndarray:
+    """Mark the largest connected region that isn't background."""
+    subject = None
     if frame.shape[-1] > 3:
-        height, width = frame.shape[:2]
-        corner_size = max(2, int(min(height, width) * 0.05))
-        alpha_corners = np.concatenate(
-            (
-                frame[:corner_size, :corner_size, 3].reshape(-1),
-                frame[:corner_size, -corner_size:, 3].reshape(-1),
-                frame[-corner_size:, :corner_size, 3].reshape(-1),
-                frame[-corner_size:, -corner_size:, 3].reshape(-1),
-            )
-        )
-        if float(np.median(alpha_corners)) < 0.5:
-            return [0.0] * frame.shape[-1]
+        alpha = frame[..., 3]
+        low, high = np.percentile(alpha, (5, 95))
+        if high - low > 0.05 and low < 0.95:
+            subject = alpha > 0.05
+    if subject is None:
+        background = np.median(corner_pixels(frame[..., :3]), axis=0)
+        subject = np.linalg.norm(frame[..., :3] - background, axis=2) > 0.08
 
-    border = _corner_background(frame).tolist()
-    if frame.shape[-1] > 3:
-        border.extend([1.0] * (frame.shape[-1] - 3))
-    return border
+    subject = subject.astype(np.uint8)
+    subject = cv2.morphologyEx(subject, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    subject = cv2.morphologyEx(subject, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
-
-def _foreground_mask(frame: np.ndarray) -> np.ndarray:
-    """Return the largest connected subject region in an image."""
-    if frame.shape[-1] > 3:
-        alpha = frame[..., 3].astype(np.float32, copy=False)
-        alpha_range = float(np.percentile(alpha, 95) - np.percentile(alpha, 5))
-        if alpha_range > 0.05 and float(np.percentile(alpha, 5)) < 0.95:
-            foreground = (alpha > 0.05).astype(np.uint8)
-        else:
-            foreground = None
-    else:
-        foreground = None
-
-    if foreground is None:
-        rgb = frame[..., :3].astype(np.float32, copy=False)
-        background = _corner_background(frame)
-        difference = np.linalg.norm(rgb - background[None, None, :], axis=2)
-        foreground = (difference > 0.08).astype(np.uint8)
-
-    foreground = cv2.morphologyEx(
-        foreground,
-        cv2.MORPH_OPEN,
-        np.ones((3, 3), dtype=np.uint8),
-    )
-    foreground = cv2.morphologyEx(
-        foreground,
-        cv2.MORPH_CLOSE,
-        np.ones((5, 5), dtype=np.uint8),
-    )
-
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground, 8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(subject, connectivity=8)
     if count <= 1:
         raise ValueError("Could not detect a foreground subject in the image.")
-
-    label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    area = int(stats[label, cv2.CC_STAT_AREA])
-    if area < max(16, int(frame.shape[0] * frame.shape[1] * 0.001)):
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    if areas.max() < max(16, int(subject.size * 0.001)):
         raise ValueError("Could not detect a sufficiently large foreground subject.")
-    return (labels == label).astype(np.uint8)
+    return (labels == 1 + np.argmax(areas)).astype(np.uint8)
 
 
-def _foreground_bbox(frame: np.ndarray) -> tuple[int, int, int, int]:
-    """Find the main subject against the image's corner background."""
-    foreground = _foreground_mask(frame)
-    ys, xs = np.where(foreground)
-    if len(xs) == 0:
-        raise ValueError("Could not detect a foreground subject in the image.")
-    return (
-        int(xs.min()),
-        int(ys.min()),
-        int(xs.max() - xs.min() + 1),
-        int(ys.max() - ys.min() + 1),
-    )
-
-
-def _alignment_transform(
-    root_frame: np.ndarray,
-    reference_frame: np.ndarray,
-    match_axis: str,
-    scaling_mode: str = "Precise",
+def _match_bounds(
+    root_mask: np.ndarray, mask: np.ndarray, match_height: bool, proportional: bool
 ) -> np.ndarray:
-    """Build a fixed scale/anchor transform from root and the first frame.
+    """Return the [scale x, scale y, offset x, offset y] that fits one subject's bounds to another's."""
+    root_x, root_y, root_width, root_height = cv2.boundingRect(root_mask)
+    x, y, width, height = cv2.boundingRect(mask)
 
-    The subject, rather than the source canvas, determines the scale. Precise
-    mode independently scales X and Y to match the root silhouette bounds;
-    proportional mode uses the selected axis' scale for both dimensions. The
-    result is anchored by the selected axis and reused for every frame in the
-    batch.
-    """
-    if match_axis not in {"Height (Y)", "Width (X)"}:
-        raise ValueError(
-            "match_axis must be 'Height (Y)' or 'Width (X)'; "
-            f"received {match_axis!r}."
-        )
-    if scaling_mode not in {"Precise", "Proportional"}:
-        raise ValueError(
-            "scaling_mode must be 'Precise' or 'Proportional'; "
-            f"received {scaling_mode!r}."
-        )
+    scale_x, scale_y = root_width / width, root_height / height
+    if proportional:
+        scale_x = scale_y = scale_y if match_height else scale_x
 
-    root_x, root_y, root_width, root_height = _foreground_bbox(root_frame)
-    reference_x, reference_y, reference_width, reference_height = _foreground_bbox(
-        reference_frame
-    )
-
-    if scaling_mode == "Proportional":
-        match_scale = (
-            root_height / max(1.0, float(reference_height))
-            if match_axis == "Height (Y)"
-            else root_width / max(1.0, float(reference_width))
-        )
-        scale_x = scale_y = match_scale
+    # Line up the leading edge of the matched axis and the center of the other one.
+    if match_height:
+        offset_x = root_x + root_width / 2.0 - (x + width / 2.0) * scale_x
+        offset_y = root_y - y * scale_y
     else:
-        scale_x = root_width / max(1.0, float(reference_width))
-        scale_y = root_height / max(1.0, float(reference_height))
-    root_center_x = root_x + root_width / 2.0
-    reference_center_x = reference_x + reference_width / 2.0
-    root_center_y = root_y + root_height / 2.0
-    reference_center_y = reference_y + reference_height / 2.0
-
-    if match_axis == "Height (Y)":
-        translate_x = root_center_x - reference_center_x * scale_x
-        translate_y = root_y - reference_y * scale_y
-    else:
-        translate_x = root_x - reference_x * scale_x
-        translate_y = root_center_y - reference_center_y * scale_y
-
-    return np.float32(
-        (
-            (scale_x, 0.0, translate_x),
-            (0.0, scale_y, translate_y),
-        )
-    )
+        offset_x = root_x - x * scale_x
+        offset_y = root_y + root_height / 2.0 - (y + height / 2.0) * scale_y
+    return np.float32((scale_x, scale_y, offset_x, offset_y))
 
 
 def _sample_distance(distance: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -207,209 +93,100 @@ def _sample_distance(distance: np.ndarray, points: np.ndarray) -> np.ndarray:
 
 
 def _edge_points(mask: np.ndarray) -> np.ndarray:
-    """Return a deterministic, bounded sample of a silhouette edge."""
-    edge = cv2.morphologyEx(
-        mask,
-        cv2.MORPH_GRADIENT,
-        np.ones((3, 3), dtype=np.uint8),
-    )
-    points = np.column_stack(np.where(edge > 0)[::-1]).astype(np.float32)
-    if len(points) <= ALIGN_REFINEMENT_POINTS:
-        return points
-
-    indexes = np.linspace(
-        0,
-        len(points) - 1,
-        ALIGN_REFINEMENT_POINTS,
-        dtype=np.int32,
-    )
-    return points[indexes]
+    """Return the XY coordinates of a silhouette's edge, evenly thinned out if there are many."""
+    edge = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    points = np.argwhere(edge)[:, ::-1].astype(np.float32)
+    if len(points) > MAX_EDGE_POINTS:
+        points = points[np.linspace(0, len(points) - 1, MAX_EDGE_POINTS, dtype=np.int32)]
+    return points
 
 
-def _refine_alignment_transform(
-    root_frame: np.ndarray,
-    reference_frame: np.ndarray,
-    initial_transform: np.ndarray,
-    scaling_mode: str = "Precise",
+def _refine(
+    root_mask: np.ndarray, mask: np.ndarray, initial: np.ndarray, proportional: bool
 ) -> np.ndarray:
-    """Fine-tune scale and translation against the two silhouettes.
+    """Nudge scale and offset until the two silhouettes' edges lie closest together.
 
-    The search is deliberately local. Bounding-box matching establishes the
-    stable animation scale first; this pass only corrects small registration
-    errors such as a one- or two-pixel horizontal drift. In proportional mode
-    the X and Y scales are refined together. Rotation and shear are excluded
-    so pose changes cannot tilt or distort the batch.
+    Rotation and shear are left out so that a pose change can't tilt or distort the batch.
     """
-    if scaling_mode not in {"Precise", "Proportional"}:
-        raise ValueError(
-            "scaling_mode must be 'Precise' or 'Proportional'; "
-            f"received {scaling_mode!r}."
-        )
-
-    root_mask = _foreground_mask(root_frame)
-    reference_mask = _foreground_mask(reference_frame)
-    root_distance = cv2.distanceTransform(
-        (1 - root_mask).astype(np.uint8),
-        cv2.DIST_L2,
-        3,
+    root_points, points = _edge_points(root_mask), _edge_points(mask)
+    root_distance, distance = (
+        cv2.distanceTransform(1 - silhouette, cv2.DIST_L2, 3) for silhouette in (root_mask, mask)
     )
-    reference_distance = cv2.distanceTransform(
-        (1 - reference_mask).astype(np.uint8),
-        cv2.DIST_L2,
-        3,
-    )
-    root_points = _edge_points(root_mask)
-    reference_points = _edge_points(reference_mask)
-    if len(root_points) == 0 or len(reference_points) == 0:
-        return initial_transform
-
-    parameters = np.float32(
-        (
-            initial_transform[0, 0],
-            initial_transform[1, 1],
-            initial_transform[0, 2],
-            initial_transform[1, 2],
-        )
-    )
-    proportional = scaling_mode == "Proportional"
-    if proportional:
-        parameters[1] = parameters[0]
 
     def score(candidate: np.ndarray) -> float:
-        scale_x, scale_y, offset_x, offset_y = candidate
-        if scale_x <= 0.0 or scale_y <= 0.0:
-            return float("inf")
-
-        transformed_reference = reference_points * np.float32(
-            (scale_x, scale_y)
-        ) + np.float32((offset_x, offset_y))
-        forward = _sample_distance(root_distance, transformed_reference)
-
-        transformed_root = (
-            root_points - np.float32((offset_x, offset_y))
-        ) / np.float32((scale_x, scale_y))
-        backward = _sample_distance(reference_distance, transformed_root)
-        if len(forward) == 0 or len(backward) == 0:
+        """Average distance between the edges, measured in both directions."""
+        scale, offset = candidate[:2], candidate[2:]
+        forward = _sample_distance(root_distance, points * scale + offset)
+        backward = _sample_distance(distance, (root_points - offset) / scale)
+        if not len(forward) or not len(backward):
             return float("inf")
         return float(forward.mean() + backward.mean())
 
-    best_score = score(parameters)
-    # Do not fit pose changes as scale/translation. Fine registration is only
-    # useful when frame 1 is already a close silhouette match to the root;
-    # otherwise the bbox transform is the more stable animation anchor.
-    if best_score > 12.0:
-        return initial_transform
+    best, best_score = initial, score(initial)
+    if best_score > MAX_REFINABLE_SCORE:
+        return initial
 
-    initial = parameters.copy()
-    for scale_step, offset_step in (
-        (0.01, 2.0),
-        (0.003, 0.5),
-        (0.001, 0.15),
-        (0.0003, 0.05),
-    ):
-        limits = np.float32(
-            (
-                (initial[0] * 0.98, initial[0] * 1.02),
-                (initial[1] * 0.98, initial[1] * 1.02),
-                (initial[2] - 8.0, initial[2] + 8.0),
-                (initial[3] - 8.0, initial[3] + 8.0),
-            )
-        )
-        indexes = (0, 2, 3) if proportional else (0, 1, 2, 3)
-        for _ in range(8):
-            changed = False
-            for index in indexes:
-                step = scale_step if index < 2 else offset_step
-                candidate_best = parameters
-                candidate_score = best_score
-                for direction in (-1.0, 1.0):
-                    candidate = parameters.copy()
-                    candidate[index] += direction * step
-                    candidate[index] = np.clip(
-                        candidate[index],
-                        limits[index, 0],
-                        limits[index, 1],
-                    )
-                    if proportional and index == 0:
+    low = np.float32((*(initial[:2] * 0.98), *(initial[2:] - 8.0)))
+    high = np.float32((*(initial[:2] * 1.02), *(initial[2:] + 8.0)))
+    for scale_step, offset_step in REFINEMENT_STEPS:
+        steps = (scale_step, scale_step, offset_step, offset_step)
+        for _ in range(MAX_ROUNDS_PER_STEP):
+            improved = False
+            for index in (0, 2, 3) if proportional else (0, 1, 2, 3):
+                candidates = []
+                for step in (-steps[index], steps[index]):
+                    candidate = best.copy()
+                    candidate[index] += step
+                    candidate = np.clip(candidate, low, high)
+                    if proportional:
                         candidate[1] = candidate[0]
-                    candidate_value = score(candidate)
-                    if candidate_value < candidate_score:
-                        candidate_best = candidate
-                        candidate_score = candidate_value
+                    candidates.append((score(candidate), candidate))
+                candidate_score, candidate = min(candidates, key=lambda item: item[0])
                 if candidate_score < best_score:
-                    parameters = candidate_best
-                    best_score = candidate_score
-                    changed = True
-            if not changed:
+                    best, best_score, improved = candidate, candidate_score, True
+            if not improved:
                 break
+    return best
 
-    scale_y = parameters[0] if proportional else parameters[1]
-    return np.float32(
-        (
-            (parameters[0], 0.0, parameters[2]),
-            (0.0, scale_y, parameters[3]),
-        )
+
+def _shared_canvas(
+    root_mask: np.ndarray, masks: list[np.ndarray], placement: np.ndarray
+) -> tuple[tuple[int, int], np.ndarray]:
+    """Size a canvas that fits the whole root frame and every aligned subject.
+
+    Returns its (width, height) and the root frame's XY position on it.
+    """
+    scale, offset = placement[:2], placement[2:]
+    low = np.zeros(2)
+    high = np.array(root_mask.shape[::-1], dtype=np.float64)
+    for mask in masks:
+        x, y, width, height = cv2.boundingRect(mask)
+        low = np.minimum(low, np.float32((x, y)) * scale + offset)
+        high = np.maximum(high, np.float32((x + width, y + height)) * scale + offset)
+    low = np.floor(low - CANVAS_PADDING)
+    width, height = np.ceil(high + CANVAS_PADDING) - low
+    return (int(width), int(height)), -low
+
+
+def _border_color(frame: np.ndarray) -> list[float]:
+    """Color for the area around a frame: its background, or transparent if that is see-through."""
+    color = np.median(corner_pixels(frame), axis=0)
+    if len(color) > 3:
+        if color[3] < 0.5:
+            return [0.0] * len(color)
+        color[3:] = 1.0
+    return color.tolist()
+
+
+def _place(frame: np.ndarray, scale, offset, canvas_size: tuple[int, int]) -> np.ndarray:
+    return cv2.warpAffine(
+        frame,
+        np.float32([[scale[0], 0.0, offset[0]], [0.0, scale[1], offset[1]]]),
+        canvas_size,
+        flags=cv2.INTER_LANCZOS4,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=_border_color(frame),
     )
-
-
-def _transformed_bounds(
-    transform: np.ndarray,
-    frame: np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Return a frame's foreground bounds in root/output coordinates."""
-    x, y, width, height = _foreground_bbox(frame)
-    corners = np.float32(
-        (
-            (float(x), float(y), 1.0),
-            (float(x + width), float(y), 1.0),
-            (float(x), float(y + height), 1.0),
-            (float(x + width), float(y + height), 1.0),
-        )
-    )
-    target_corners = corners @ transform.T
-    return (
-        float(target_corners[:, 0].min()),
-        float(target_corners[:, 1].min()),
-        float(target_corners[:, 0].max()),
-        float(target_corners[:, 1].max()),
-    )
-
-
-def _expanded_canvas(
-    root_width: int,
-    root_height: int,
-    transform: np.ndarray,
-    frames: np.ndarray,
-) -> tuple[int, int, float, float]:
-    """Build a shared canvas containing root and every transformed pose."""
-    bounds = [(0.0, 0.0, float(root_width), float(root_height))]
-    bounds.extend(_transformed_bounds(transform, frame) for frame in frames)
-    min_x = min(bound[0] for bound in bounds) - ALIGN_PADDING_PX
-    min_y = min(bound[1] for bound in bounds) - ALIGN_PADDING_PX
-    max_x = max(bound[2] for bound in bounds) + ALIGN_PADDING_PX
-    max_y = max(bound[3] for bound in bounds) + ALIGN_PADDING_PX
-
-    canvas_min_x = float(np.floor(min_x))
-    canvas_min_y = float(np.floor(min_y))
-    canvas_max_x = float(np.ceil(max_x))
-    canvas_max_y = float(np.ceil(max_y))
-    return (
-        max(1, int(canvas_max_x - canvas_min_x)),
-        max(1, int(canvas_max_y - canvas_min_y)),
-        -canvas_min_x,
-        -canvas_min_y,
-    )
-
-
-def _translate_output_transform(
-    transform: np.ndarray,
-    offset_x: float,
-    offset_y: float,
-) -> np.ndarray:
-    """Move a source-to-target warp into the expanded output canvas."""
-    translated = transform.copy()
-    translated[:, 2] += np.float32((offset_x, offset_y))
-    return translated
 
 
 class AlignFramesToRootNode:
@@ -460,77 +237,32 @@ class AlignFramesToRootNode:
         match_axis: str = "Height (Y)",
         scaling_mode: str = "Precise",
     ):
-        root_frame = _as_image_batch(root_frame, "root_frame")
-        frames = _as_image_batch(frames, "frames")
-
-        if root_frame.shape[-1] != frames.shape[-1]:
+        root_batch = image_batch(root_frame, "root_frame")
+        frames = image_batch(frames, "frames")
+        for name, batch in (("root_frame", root_batch), ("frames", frames)):
+            if batch.shape[-1] < 3:
+                raise ValueError(f"{name} must have at least three image channels.")
+        if root_batch.shape[-1] != frames.shape[-1]:
             raise ValueError(
                 "root_frame and frames must have the same channel count; "
-                f"received {root_frame.shape[-1]} and {frames.shape[-1]}."
+                f"received {root_batch.shape[-1]} and {frames.shape[-1]}."
             )
 
-        root_np = root_frame[0].detach().cpu().numpy().astype(np.float32, copy=False)
-        frames_np = frames.detach().cpu().numpy().astype(np.float32, copy=False)
-        transform = _alignment_transform(
-            root_np,
-            frames_np[0],
-            match_axis,
-            scaling_mode,
-        )
-        transform = _refine_alignment_transform(
-            root_np,
-            frames_np[0],
-            transform,
-            scaling_mode,
-        )
-        output_width, output_height, offset_x, offset_y = _expanded_canvas(
-            int(root_np.shape[1]),
-            int(root_np.shape[0]),
-            transform,
-            frames_np,
-        )
-        output_transform = _translate_output_transform(
-            transform,
-            offset_x,
-            offset_y,
-        )
+        root = root_batch[0].detach().cpu().numpy().astype(np.float32, copy=False)
+        images = frames.detach().cpu().numpy().astype(np.float32, copy=False)
+        root_mask = _subject_mask(root)
+        masks = [_subject_mask(image) for image in images]
 
-        root_border_value = _warp_border_value(root_np)
-        root_transform = np.float32(
-            (
-                (1.0, 0.0, offset_x),
-                (0.0, 1.0, offset_y),
-            )
-        )
-        aligned_root = cv2.warpAffine(
-            root_np,
-            root_transform,
-            (output_width, output_height),
-            flags=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=root_border_value,
-        )
+        # Measured on the first frame and applied to all, so the animation keeps its motion.
+        proportional = scaling_mode == "Proportional"
+        placement = _match_bounds(root_mask, masks[0], match_axis == "Height (Y)", proportional)
+        placement = _refine(root_mask, masks[0], placement, proportional)
+        canvas_size, root_offset = _shared_canvas(root_mask, masks, placement)
 
-        aligned = []
-        for frame in frames_np:
-            border_value = _warp_border_value(frame)
-            aligned.append(
-                cv2.warpAffine(
-                    frame,
-                    output_transform,
-                    (output_width, output_height),
-                    flags=cv2.INTER_LANCZOS4,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=border_value,
-                )
-            )
-
-        aligned_root_output = torch.from_numpy(aligned_root[None, ...]).to(
-            device=frames.device,
-            dtype=frames.dtype,
+        scale, offset = placement[:2], placement[2:] + np.float32(root_offset)
+        aligned_root = _place(root, (1.0, 1.0), root_offset, canvas_size)
+        aligned = [_place(image, scale, offset, canvas_size) for image in images]
+        return (
+            torch.from_numpy(aligned_root[None]).to(frames),
+            torch.from_numpy(np.stack(aligned)).to(frames),
         )
-        output = torch.from_numpy(np.stack(aligned, axis=0)).to(
-            device=frames.device,
-            dtype=frames.dtype,
-        )
-        return (aligned_root_output, output)

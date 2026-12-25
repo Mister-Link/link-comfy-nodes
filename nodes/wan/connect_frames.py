@@ -6,11 +6,11 @@ from dataclasses import dataclass, field
 
 import torch
 
+from ...utils import image_batch
 from .sequence import (
     check_restore_inputs,
     dump_metadata,
     frame_mask,
-    image_batch,
     load_metadata,
     next_wan_length,
     previous_wan_length,

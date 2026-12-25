@@ -8,6 +8,8 @@ The subject itself is not changed.
 
 from __future__ import annotations
 
+from itertools import cycle
+
 import numpy as np
 import torch
 from scipy import ndimage
@@ -61,14 +63,12 @@ class MatchBackgroundNode:
         }
 
     def match(self, img_target, img_ref, threshold, edge_softness):
-        ref_bg = [_border_color(img_ref[i % img_ref.shape[0], ..., :3].cpu().numpy())
-                  for i in range(img_ref.shape[0])]
+        backgrounds = [_border_color(ref) for ref in img_ref[..., :3].cpu().numpy()]
         images, masks = [], []
-        for i in range(img_target.shape[0]):
-            x = img_target[i, ..., :3].cpu().numpy().astype(np.float32)
-            alpha = _subject_alpha(x, _border_color(x), threshold, edge_softness)
-            new_bg = ref_bg[i % len(ref_bg)][None, None, :]
-            out = x * alpha[..., None] + new_bg * (1.0 - alpha[..., None])
-            images.append(torch.from_numpy(out.astype(np.float32)))
+        for target, background in zip(img_target, cycle(backgrounds)):
+            target = target[..., :3].cpu().numpy().astype(np.float32)
+            alpha = _subject_alpha(target, _border_color(target), threshold, edge_softness)
+            image = target * alpha[..., None] + background * (1.0 - alpha[..., None])
+            images.append(torch.from_numpy(image.astype(np.float32)))
             masks.append(torch.from_numpy(alpha.astype(np.float32)))
         return (torch.stack(images), torch.stack(masks))

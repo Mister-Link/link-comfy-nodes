@@ -1,159 +1,141 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 import torch
 
-# Border of transparent pixels kept between the stabilized content and the
-# canvas edge. A few pixels are needed because Lanczos resampling has a small
-# ringing footprint beyond the detected foreground bounds.
-PADDING_PX = 4
+# Transparent border around the content. Lanczos resampling rings a few pixels beyond it.
+PADDING = 4
 
-# Below this cv2.phaseCorrelate response, a pairwise shift is treated as
-# unreliable (occlusion, motion blur, low-texture frame pair) and dropped to
-# zero rather than trusted. Because positions are a cumulative sum of edges,
-# one bad edge otherwise poisons every subsequent frame's position, not just
-# the pair it was measured from.
-RESPONSE_THRESHOLD = 0.10
+# Shifts measured with less confidence than this (occlusion, blur, little texture) are
+# ignored. Positions add up over time, so one bad shift would move every later frame.
+MIN_CONFIDENCE = 0.10
 
-# Moving-average window applied to the measured position curve. Even a
-# "good" phase-correlate match has sub-pixel measurement noise; without
-# damping that noise is applied to the output at full strength every frame,
-# which is what shows up as a few pixels of jitter. Five frames suppresses
-# isolated registration noise while preserving the broad displacement of a
-# jump or other one-shot action.
+# Averaging over five frames removes the sub-pixel noise in the measured positions but
+# keeps the broad movement of a jump.
 SMOOTHING_WINDOW = 5
 
+VISIBLE = 1.0 / 255.0
 
-def _foreground(mask: np.ndarray):
-    # ComfyUI masks use 0 for opaque and 1 for transparent.  An RGB image
-    # without an alpha channel therefore arrives here as an all-zero mask;
-    # that means "no mask supplied", not "the entire frame is invisible".
-    # Treat tiny interpolation residue the same way so Join/Split Image with
-    # Alpha cannot erase the registration signal and output alpha.
-    if not np.any(np.abs(mask) > (1.0 / 255.0)):
-        h, w = mask.shape
-        opaque = np.ones_like(mask, dtype=np.float32)
-        return opaque, opaque, (0, 0, w, h)
 
-    mask_u8 = np.clip(mask * 255, 0, 255).astype(np.uint8)
-    _, binary = cv2.threshold(mask_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+@dataclass
+class _Subject:
+    alpha: np.ndarray
+    # Alpha of the largest connected part only, used to measure movement
+    tracked_alpha: np.ndarray
+    # left, top, right, bottom of everything visible, including detached hats or props
+    box: tuple[int, int, int, int]
+
+
+def _find_subject(mask: np.ndarray) -> _Subject:
+    height, width = mask.shape
+    # An image without alpha arrives with an all-zero mask, which means "no mask".
+    if not np.any(np.abs(mask) > VISIBLE):
+        opaque = np.ones_like(mask)
+        return _Subject(opaque, opaque, (0, 0, width, height))
+
+    # Masks may mark either the subject or the background; the border shows which.
+    levels = np.clip(mask * 255, 0, 255).astype(np.uint8)
+    _, binary = cv2.threshold(levels, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     border = np.concatenate([binary[0], binary[-1], binary[:, 0], binary[:, -1]])
-    bg_white = np.median(border) > 127
-    foreground = (binary == 0 if bg_white else binary == 255).astype(np.uint8)
-    source_alpha = 1.0 - mask if bg_white else mask
-    visible = source_alpha > (1.0 / 255.0)
-    ys, xs = np.where(visible)
-    if len(xs):
-        full_bounds = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-    else:
-        h, w = mask.shape
-        full_bounds = (0, 0, w, h)
+    marks_background = np.median(border) > 127
+    alpha = 1.0 - mask if marks_background else mask
+    foreground = ((binary == 255) != marks_background).astype(np.uint8)
 
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground, 8)
+    left, top, box_width, box_height = cv2.boundingRect((alpha > VISIBLE).astype(np.uint8))
+    # A frame that is hidden completely has no size of its own to contribute.
+    box = (left, top, left + box_width, top + box_height) if box_width else (0, 0, width, height)
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground, connectivity=8)
     if count <= 1:
-        return source_alpha, source_alpha, full_bounds
-    label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    component = (labels == label).astype(np.uint8)
-    keep = cv2.dilate(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), 1).astype(np.float32)
-    alpha = source_alpha * keep
-    # Use the complete alpha bounds for canvas sizing even though the largest
-    # component is used for registration. A disconnected hat, hand, prop, or
-    # effect must never be cropped just because it is not the largest island.
-    return alpha, source_alpha, full_bounds
+        return _Subject(alpha, alpha, box)
+    largest = (labels == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])).astype(np.uint8)
+    ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    return _Subject(alpha, alpha * cv2.dilate(largest, ellipse).astype(np.float32), box)
 
 
-def _registration_signal(frame: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+def _tracking_image(frame: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Combine shape and brightness, blurred so that pixel noise doesn't register as motion."""
     luminance = frame[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     signal = 0.35 * alpha + 0.65 * luminance * alpha
-    # Blur out per-pixel noise (antialiasing, compression, per-frame Otsu
-    # threshold flicker on the mask edge) that phaseCorrelate would otherwise
-    # register as motion. Matches the intent of the old distance-transform +
-    # GaussianBlur(sigma=4) signal this replaced, just applied to the new
-    # luminance-weighted signal instead of a binary mask.
-    signal = cv2.GaussianBlur(signal.astype(np.float32), (0, 0), 2.0)
-
-    return signal
+    return cv2.GaussianBlur(signal.astype(np.float32), (0, 0), 2.0)
 
 
-def _pairwise_shift(previous: np.ndarray, current: np.ndarray) -> tuple[float, float, float]:
-    window = cv2.createHanningWindow((previous.shape[1], previous.shape[0]), cv2.CV_32F)
-    shift, response = cv2.phaseCorrelate(previous, current, window)
-    return float(shift[0]), float(shift[1]), float(response)
-
-
-def _smooth_linear(positions: np.ndarray, window: int) -> np.ndarray:
-    """Moving average for a one-shot sequence without wrapping endpoints."""
-    n = len(positions)
-    if n <= window:
+def _smooth(positions: np.ndarray) -> np.ndarray:
+    """Moving average that holds the first and last position instead of wrapping around."""
+    if len(positions) <= SMOOTHING_WINDOW:
         return positions
-    pad = window // 2
-    kernel = np.ones(window, dtype=np.float32) / window
-    smoothed = np.empty_like(positions)
-    for axis in range(positions.shape[1]):
-        padded = np.pad(positions[:, axis], (pad, pad), mode="edge")
-        smoothed[:, axis] = np.convolve(padded, kernel, mode="valid")
-    return smoothed
+    margin = SMOOTHING_WINDOW // 2
+    kernel = np.ones(SMOOTHING_WINDOW, dtype=np.float32) / SMOOTHING_WINDOW
+    padded = np.pad(positions, ((margin, margin), (0, 0)), mode="edge")
+    return np.stack([np.convolve(axis, kernel, mode="valid") for axis in padded.T], axis=1)
 
 
-def _registration_positions(
-    scaled_frames: list[np.ndarray],
-    scaled_alphas: list[np.ndarray],
-) -> np.ndarray:
-    """Measure open-chain global positions in the scaled frame space.
+def _measure_positions(frames: list[np.ndarray], alphas: list[np.ndarray]) -> np.ndarray:
+    """Measure where the subject is in each frame, relative to its median position."""
+    images = [_tracking_image(*pair) for pair in zip(frames, alphas, strict=True)]
+    height, width = images[0].shape
+    window = cv2.createHanningWindow((width, height), cv2.CV_32F)
 
-    Playback behavior is deliberately not part of stabilization metadata. The
-    registration pass therefore treats the batch as an ordered sequence and
-    never invents a closing edge between the last and first frame.
+    positions = np.zeros((len(images), 2), dtype=np.float32)
+    for index in range(1, len(images)):
+        shift, confidence = cv2.phaseCorrelate(images[index - 1], images[index], window)
+        positions[index] = positions[index - 1]
+        if np.float32(confidence) >= MIN_CONFIDENCE:
+            positions[index] += np.float32(shift)
+    return _smooth(positions - np.median(positions, axis=0))
+
+
+def _parse_anchor(anchor, width: int, height: int) -> np.ndarray | None:
+    """Read an anchor from Load Folder with Anchor, scaled to the current frame size.
+
+    Anything that isn't an anchor counts as "no anchor".
     """
-    signals = [
-        _registration_signal(frame, alpha)
-        for frame, alpha in zip(scaled_frames, scaled_alphas)
-    ]
-    if len(signals) <= 1:
-        return np.zeros((len(signals), 2), dtype=np.float32)
-
-    edges = np.asarray(
-        [_pairwise_shift(a, b) for a, b in zip(signals, signals[1:])],
-        dtype=np.float32,
-    )
-    edges[edges[:, 2] < RESPONSE_THRESHOLD, :2] = 0.0
-    positions = np.zeros((len(signals), 2), dtype=np.float32)
-    for index, edge in enumerate(edges, start=1):
-        positions[index] = positions[index - 1] + edge[:2]
-    positions -= np.median(positions, axis=0)
-    return _smooth_linear(positions, SMOOTHING_WINDOW)
-
-
-def _corrected_content_bounds(
-    boxes: list[tuple[int, int, int, int]],
-    scale: float,
-    corrections: np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Find the union of all foreground boxes after stabilization motion."""
-    bounds = np.asarray(
-        [
+    if not anchor:
+        return None
+    try:
+        data = json.loads(anchor) if isinstance(anchor, str) else anchor
+        point = data.get("anchor", data)
+        source = data.get("sourceSize", {})
+        return np.float32(
             (
-                x1 * scale + dx,
-                y1 * scale + dy,
-                x2 * scale + dx,
-                y2 * scale + dy,
+                float(point["x"]) * width / max(1.0, float(source.get("w", width))),
+                float(point["y"]) * height / max(1.0, float(source.get("h", height))),
             )
-            for (x1, y1, x2, y2), (dx, dy) in zip(boxes, corrections)
-        ],
-        dtype=np.float32,
-    )
-    return (
-        float(bounds[:, 0].min()),
-        float(bounds[:, 1].min()),
-        float(bounds[:, 2].max()),
-        float(bounds[:, 3].max()),
-    )
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _match_masks(mask: torch.Tensor, frames: np.ndarray) -> np.ndarray:
+    masks = mask.detach().cpu().numpy().astype(np.float32)
+    if masks.ndim == 4:
+        masks = masks[..., 0]
+    if len(masks) == 1:
+        masks = np.repeat(masks, len(frames), axis=0)
+    if len(frames) != len(masks):
+        raise ValueError(f"Frame count mismatch: image={len(frames)}, mask={len(masks)}")
+    if frames.shape[1:3] != masks.shape[1:3]:
+        raise ValueError(f"Frame size mismatch: image={frames.shape[1:3]}, mask={masks.shape[1:3]}")
+    return masks
+
+
+def _rounded_point(point: np.ndarray) -> dict[str, int]:
+    return {"x": round(float(point[0])), "y": round(float(point[1]))}
 
 
 class StabilizeFramesNode:
+    """Remove jitter from an animation, or pin it to a fixed anchor point.
+
+    Without an anchor, the frames are scaled to fill the canvas, their movement is
+    measured and cancelled, and the result is centered. With an anchor, every frame
+    stays exactly where it is, so the anchor lands on the same spot throughout.
+    Both crop the empty space around the content.
+    """
+
     CATEGORY = "Image/Animation"
     RETURN_TYPES = ("IMAGE", "MASK", "STRING")
     RETURN_NAMES = ("frames", "masks", "stabilization_metadata")
@@ -171,216 +153,90 @@ class StabilizeFramesNode:
             },
         }
 
-    @staticmethod
-    def _parse_anchor(anchor: str, width: int, height: int):
-        if not anchor:
-            return None
-        try:
-            payload = json.loads(anchor) if isinstance(anchor, str) else anchor
-            point = payload.get("anchor", payload)
-            source_size = payload.get("sourceSize", {})
-            source_w = max(1.0, float(source_size.get("w", width)))
-            source_h = max(1.0, float(source_size.get("h", height)))
-            return np.asarray(
-                [
-                    float(point["x"]) * width / source_w,
-                    float(point["y"]) * height / source_h,
-                ],
-                dtype=np.float32,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-            return None
-
-    def stabilize(
-        self,
-        image: torch.Tensor,
-        mask: torch.Tensor,
-        anchor: str = "",
-    ):
+    def stabilize(self, image: torch.Tensor, mask: torch.Tensor, anchor: str = ""):
         frames = image.detach().cpu().numpy().astype(np.float32)
-        masks = mask.detach().cpu().numpy().astype(np.float32)
-        if masks.ndim == 4:
-            masks = masks[..., 0]
-        if masks.shape[0] == 1 and frames.shape[0] > 1:
-            masks = np.repeat(masks, frames.shape[0], axis=0)
-        if frames.shape[0] != masks.shape[0]:
-            raise ValueError(f"Frame count mismatch: image={frames.shape[0]}, mask={masks.shape[0]}")
-        if frames.shape[1:3] != masks.shape[1:3]:
-            raise ValueError(f"Frame size mismatch: image={frames.shape[1:3]}, mask={masks.shape[1:3]}")
+        masks = _match_masks(mask, frames)
+        height, width = frames.shape[1:3]
+        anchor_point = _parse_anchor(anchor, width, height)
 
-        # The canvas the caller handed us is also the canvas we hand back -
-        # stabilization must only ever translate content to cancel jitter,
-        # never resize or crop it. Two separate generation batches that get
-        # normalized against a shared fixed reference canvas (the old
-        # behavior) end up at different effective zoom levels depending on
-        # each batch's own detected foreground size, which is what caused
-        # idle_r_alt2 to render visibly wider than idle_r/idle_r_alt despite
-        # a nominally identical frame size.
-        h, w = frames.shape[1:3]
-        static_anchor = self._parse_anchor(anchor, w, h)
+        subjects = [_find_subject(frame_mask) for frame_mask in masks]
+        images, alphas = list(frames), [subject.alpha for subject in subjects]
+        if not any(np.any(alpha > VISIBLE) for alpha in alphas):
+            raise ValueError("The mask hides every frame completely.")
+        boxes = np.array([subject.box for subject in subjects], dtype=np.float64)
+        scale = 1.0
+        positions = np.zeros((len(frames), 2), dtype=np.float32)
 
-        alphas, render_alphas, boxes, widths, heights = [], [], [], [], []
-        for current_mask in masks:
-            alpha, render_alpha, (x1, y1, x2, y2) = _foreground(current_mask)
-            alphas.append(alpha)
-            render_alphas.append(render_alpha)
-            boxes.append((x1, y1, x2, y2))
-            widths.append(max(1, x2 - x1))
-            heights.append(max(1, y2 - y1))
+        if anchor_point is None:
+            box_sizes = (boxes[:, 2:] - boxes[:, :2]).max(axis=0)
+            scale = float(min((np.array((width, height)) - 2 * PADDING) / box_sizes))
+            size = (max(1, round(width * scale)), max(1, round(height * scale)))
+            tracked = [cv2.resize(subject.tracked_alpha, size) for subject in subjects]
+            images = [cv2.resize(frame, size, interpolation=cv2.INTER_LANCZOS4) for frame in images]
+            alphas = [cv2.resize(alpha, size) for alpha in alphas]
+            positions = _measure_positions(images, tracked)
 
-        # Scale content to fill the canvas (minus a small transparent
-        # border) as much as possible while preserving aspect ratio - the
-        # limiting axis fills to the border exactly; the other axis is
-        # letterboxed with transparent padding split evenly on both sides
-        # rather than stretched to match.
-        if static_anchor is not None:
-            # Anchored mode is intentionally deterministic. The selected
-            # coordinate is a canvas contract, not a visual-tracking hint:
-            # every source frame receives the same transform.
-            scale = 1.0
-            scaled_frames = list(frames)
-            scaled_alphas = list(alphas)
-            scaled_render_alphas = list(render_alphas)
-            positions = np.zeros((len(frames), 2), dtype=np.float32)
-        else:
-            scale = min(
-                (w - 2 * PADDING_PX) / max(widths),
-                (h - 2 * PADDING_PX) / max(heights),
-            )
+        # Bounds of the content once every frame has been moved back into place
+        placed = (boxes * scale).astype(np.float32) - np.tile(positions, 2)
+        low = placed[:, :2].min(axis=0).astype(np.float64)
+        high = placed[:, 2:].max(axis=0).astype(np.float64)
+        offset = np.zeros(2)
+        if anchor_point is None:
+            canvas = np.array((width, height))
+            offset = PADDING + (canvas - 2 * PADDING - (high - low)) / 2.0 - low
 
-            # Unanchored mode retains automatic registration.
-            scaled_frames, scaled_alphas, scaled_render_alphas = [], [], []
-            for frame, alpha, render_alpha in zip(frames, alphas, render_alphas):
-                size = (
-                    max(1, round(frame.shape[1] * scale)),
-                    max(1, round(frame.shape[0] * scale)),
-                )
-                scaled_frames.append(cv2.resize(frame, size, interpolation=cv2.INTER_LANCZOS4))
-                scaled_alphas.append(cv2.resize(alpha, size, interpolation=cv2.INTER_LINEAR))
-                scaled_render_alphas.append(cv2.resize(render_alpha, size, interpolation=cv2.INTER_LINEAR))
-
-            positions = _registration_positions(
-                scaled_frames,
-                scaled_alphas,
-            )
-        corrections = -positions
-
-        # The image is moved by `corrections` to remove the source motion.
-        # The game later adds this inverse displacement back per frame, after
-        # pixelization and spritesheet trimming. Reported in the same units
-        # as sourceSize (original canvas pixels), not the internal scaled
-        # working space.
-        motion_offsets = positions / scale
-
-        # Center the corrected foreground union, rather than the full source
-        # canvas. This removes arbitrary source padding (especially above the
-        # subject) while keeping every corrected pose inside the output.
-        min_x, min_y, max_x, max_y = _corrected_content_bounds(
-            boxes,
-            scale,
-            corrections,
+        # Crop to the content, or grow the canvas where it now extends past the edge.
+        origin = np.floor(low + offset).astype(int) - PADDING
+        output_width, output_height = (
+            int(length) for length in np.ceil(high + offset).astype(int) + PADDING - origin
         )
-        center_x = PADDING_PX + (w - 2 * PADDING_PX - (max_x - min_x)) / 2.0 - min_x
-        center_y = PADDING_PX + (h - 2 * PADDING_PX - (max_y - min_y)) / 2.0 - min_y
 
-        # The anchor node supplies one fixed source/output coordinate, not a
-        # per-frame point and not a replacement canvas center. Anchored mode
-        # uses the identity transform here; the same source coordinate is
-        # therefore in the same place for every output frame.
-        output_pivot = np.asarray([w / 2.0, h / 2.0], dtype=np.float32)
-        if static_anchor is not None:
-            center_x = float(static_anchor[0] - static_anchor[0] * scale - corrections[0][0])
-            center_y = float(static_anchor[1] - static_anchor[1] * scale - corrections[0][1])
-            # The clicked point is the stabilization reference only. It is
-            # commonly the feet, but the engine's render pivot is the
-            # physics-body center. That center is the middle of the
-            # canonical output canvas, not the clicked anchor.
-            output_pivot = None
-
-        # Compute a tight canvas from every transformed content bound. Keep
-        # only a small safety border for resampling; crop transparent source
-        # margins, but grow the canvas whenever anchoring needs more room.
-        placed_min_x = min_x + center_x
-        placed_min_y = min_y + center_y
-        placed_max_x = max_x + center_x
-        placed_max_y = max_y + center_y
-        canvas_min_x = int(np.floor(placed_min_x)) - PADDING_PX
-        canvas_min_y = int(np.floor(placed_min_y)) - PADDING_PX
-        canvas_max_x = int(np.ceil(placed_max_x)) + PADDING_PX
-        canvas_max_y = int(np.ceil(placed_max_y)) + PADDING_PX
-        output_width = max(1, canvas_max_x - canvas_min_x)
-        output_height = max(1, canvas_max_y - canvas_min_y)
-        canvas_shift_x = -canvas_min_x
-        canvas_shift_y = -canvas_min_y
-
-        # Expanding the canvas adds only transparent padding. No source pixel
-        # is discarded when anchor placement moves content past an old edge.
-        result, output_masks, manifest_frames = [], [], []
-        for index, (frame, render_alpha, (dx, dy)) in enumerate(
-            zip(scaled_frames, scaled_render_alphas, corrections)
-        ):
-            transform = np.float32(
-                [[1, 0, center_x + dx + canvas_shift_x],
-                 [0, 1, center_y + dy + canvas_shift_y]]
+        def place(source: np.ndarray, position: np.ndarray, interpolation: int) -> np.ndarray:
+            x, y = np.float32(offset) - position - np.float32(origin)
+            transform = np.float32([[1, 0, x], [0, 1, y]])
+            return cv2.warpAffine(
+                source, transform, (output_width, output_height), flags=interpolation
             )
-            corrected_frame = cv2.warpAffine(
-                frame,
-                transform,
-                (output_width, output_height),
-                flags=cv2.INTER_LANCZOS4,
-                borderMode=cv2.BORDER_CONSTANT,
-            )
-            corrected_alpha = cv2.warpAffine(
-                render_alpha,
-                transform,
-                (output_width, output_height),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-            )
-            result.append(np.concatenate([corrected_frame[:, :, :3], corrected_alpha[..., None]], axis=-1))
-            output_masks.append(corrected_alpha)
-            manifest_frames.append({
-                "index": index,
-                "spriteSourceSize": {"x": 0, "y": 0, "w": output_width, "h": output_height},
-                "motionOffset": {"x": float(motion_offsets[index][0]), "y": float(motion_offsets[index][1])},
-            })
 
-        if not np.any(np.stack(output_masks) > 0.02):
-            raise ValueError("Registration moved all frames outside their canvas")
+        output_masks = np.stack(
+            [place(*pair, cv2.INTER_LINEAR) for pair in zip(alphas, positions, strict=True)]
+        )
+        output_colors = np.stack(
+            [
+                place(source[..., :3], position, cv2.INTER_LANCZOS4)
+                for source, position in zip(images, positions, strict=True)
+            ]
+        )
+        output = np.concatenate([output_colors, output_masks[..., None]], axis=-1)
 
-        if static_anchor is not None:
-            # Anchored output is normalized to the canonical frame center so
-            # feet/head anchors do not become the game's physics origin.
-            output_anchor = static_anchor + np.asarray([canvas_shift_x, canvas_shift_y], dtype=np.float32)
-            output_pivot = np.asarray([output_width / 2.0, output_height / 2.0], dtype=np.float32)
+        # The game places a sprite by its physics body, i.e. the center of the canvas.
+        if anchor_point is None:
+            pivot = _rounded_point(np.array((width, height)) / 2.0 - origin)
         else:
-            output_anchor = None
-            output_pivot = output_pivot + np.asarray([canvas_shift_x, canvas_shift_y], dtype=np.float32)
-
+            pivot = _rounded_point(np.array((output_width, output_height)) / 2.0)
+        size = {"w": output_width, "h": output_height}
         metadata = {
             "format": "link-comfy-nodes/stabilization-v1",
-            # The stabilized sheet is anchored at the player's physics-body
-            # center. Registration history remains per-frame diagnostic data;
-            # the game must not reapply it as root motion by default.
-            "root": {
-                "type": "physics_body_center",
-                "x": round(float(output_pivot[0])),
-                "y": round(float(output_pivot[1])),
-            },
+            "root": {"type": "physics_body_center", **pivot},
+            # motionOffset is only a record of what was removed; the game must not add it back.
             "rootMotion": False,
-            "sourceSize": {"w": output_width, "h": output_height},
-            "pivot": {
-                "x": round(float(output_pivot[0])),
-                "y": round(float(output_pivot[1])),
-            },
-            "frames": manifest_frames,
+            "sourceSize": size,
+            "pivot": pivot,
+            "frames": [
+                {
+                    "index": index,
+                    "spriteSourceSize": {"x": 0, "y": 0, **size},
+                    # In pixels of the original frames
+                    "motionOffset": {"x": float(x), "y": float(y)},
+                }
+                for index, (x, y) in enumerate(positions / scale)
+            ],
         }
-        if static_anchor is not None:
-            metadata["anchor"] = {
-                "x": round(float(output_anchor[0])),
-                "y": round(float(output_anchor[1])),
-            }
+        if anchor_point is not None:
+            metadata["anchor"] = _rounded_point(anchor_point - origin)
 
-        output = torch.from_numpy(np.stack(result)).to(device=image.device, dtype=image.dtype)
-        output_masks = torch.from_numpy(np.stack(output_masks)).to(device=mask.device, dtype=mask.dtype)
-        return output, output_masks, json.dumps(metadata)
+        return (
+            torch.from_numpy(output).to(image),
+            torch.from_numpy(output_masks).to(mask),
+            json.dumps(metadata),
+        )

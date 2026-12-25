@@ -1,124 +1,82 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
-_XN, _YN, _ZN = 0.95047, 1.0, 1.08883
-_EPS3 = 216.0 / 24389.0
-_KAPPA = 24389.0 / 27.0
-
-_M_RGB2XYZ = [
-    [0.4124564, 0.3575761, 0.1804375],
-    [0.2126729, 0.7151522, 0.0721750],
-    [0.0193339, 0.1191920, 0.9503041],
-]
-_M_XYZ2RGB = [
-    [3.2404542, -1.5371385, -0.4985314],
-    [-0.9692660, 1.8760108, 0.0415560],
-    [0.0556434, -0.2040259, 1.0572252],
-]
+from .lab import lab_to_rgb, rgb_to_lab
 
 
-def _rgb_to_lab_torch(rgb: torch.Tensor) -> torch.Tensor:
-    m = torch.tensor(_M_RGB2XYZ, device=rgb.device, dtype=rgb.dtype)
-    linear = torch.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055).clamp(min=0) ** 2.4)
-    xyz = linear @ m.T
-    xr, yr, zr = xyz[..., 0] / _XN, xyz[..., 1] / _YN, xyz[..., 2] / _ZN
+@dataclass
+class _Sampling:
+    """How to pick the pixels a color distribution is measured on."""
 
-    def f(t):
-        return torch.where(t > _EPS3, t.clamp(min=1e-12) ** (1.0 / 3.0), (_KAPPA * t + 16.0) / 116.0)
-
-    fx, fy, fz = f(xr), f(yr), f(zr)
-    L = 116.0 * fy - 16.0
-    a = 500.0 * (fx - fy)
-    b = 200.0 * (fy - fz)
-    return torch.stack([L, a, b], dim=-1)
+    max_samples: int
+    per_bin_cap: int
+    lightness_bin: float
+    color_bin: float
+    trim_low: float
+    trim_high: float
 
 
-def _lab_to_rgb_torch(lab: torch.Tensor) -> torch.Tensor:
-    m = torch.tensor(_M_XYZ2RGB, device=lab.device, dtype=lab.dtype)
-    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
-    fy = (L + 16.0) / 116.0
-    fx = fy + a / 500.0
-    fz = fy - b / 200.0
+def _balanced_sample(
+    points: torch.Tensor, sampling: _Sampling, generator: torch.Generator
+) -> torch.Tensor:
+    """Randomly pick pixels, but only so many of similar color.
 
-    def finv(f):
-        f3 = f ** 3
-        return torch.where(f3 > _EPS3, f3, (116.0 * f - 16.0) / _KAPPA)
+    Without the limit, a large flat area would drown out everything else.
+    """
+    count, device = len(points), points.device
+    sizes = points.new_tensor((sampling.lightness_bin, sampling.color_bin, sampling.color_bin))
+    bins = torch.floor((points + points.new_tensor((0.0, 128.0, 128.0))) / sizes).long()
+    bins -= bins.min(dim=0).values
+    a_bins, b_bins = (bins.max(dim=0).values[1:] + 1).tolist()
+    keys = bins[:, 0] * (a_bins * b_bins) + bins[:, 1] * b_bins + bins[:, 2]
 
-    xr, yr, zr = finv(fx), finv(fy), finv(fz)
-    xyz = torch.stack([xr * _XN, yr * _YN, zr * _ZN], dim=-1)
-    linear = xyz @ m.T
-    rgb = torch.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear.clamp(min=0) ** (1 / 2.4) - 0.055)
-    return rgb.clamp(0.0, 1.0)
+    # Shuffle, then sort by bin. The first pixels of each bin are now a random pick.
+    order = torch.argsort(torch.rand(count, generator=generator, device=device))
+    order = order[torch.argsort(keys[order], stable=True)]
+    _, bin_sizes = torch.unique_consecutive(keys[order], return_counts=True)
+    bin_starts = torch.repeat_interleave(bin_sizes.cumsum(0) - bin_sizes, bin_sizes)
+    rank_in_bin = torch.arange(count, device=device) - bin_starts
+    picked = order[rank_in_bin < sampling.per_bin_cap]
 
-
-def _balanced_sample_indices(points, max_fit_samples, per_bin_cap, bin_l, bin_ab, generator):
-    n = points.shape[0]
-    device = points.device
-    if n == 0:
-        return torch.empty(0, dtype=torch.long, device=device)
-
-    ql = torch.floor(points[:, 0] / bin_l).to(torch.int64)
-    qa = torch.floor((points[:, 1] + 128.0) / bin_ab).to(torch.int64)
-    qb = torch.floor((points[:, 2] + 128.0) / bin_ab).to(torch.int64)
-    qa -= qa.min()
-    qb -= qb.min()
-    ql -= ql.min()
-    na = int(qa.max().item()) + 1
-    nb = int(qb.max().item()) + 1
-    key = ql * (na * nb) + qa * nb + qb
-
-    # random priority breaks ties within a bin so the capped subset is an
-    # unbiased random pick, matching the spirit of the original per-bin rng.choice
-    priority = torch.rand(n, generator=generator, device=device)
-    order1 = torch.argsort(priority)
-    order2 = torch.argsort(key[order1], stable=True)
-    order = order1[order2]
-
-    sorted_key = key[order]
-    _, counts = torch.unique_consecutive(sorted_key, return_counts=True)
-    starts = torch.cumsum(counts, dim=0) - counts
-    starts_full = torch.repeat_interleave(starts, counts)
-    rank = torch.arange(n, device=device) - starts_full
-    idx = order[rank < per_bin_cap]
-
-    if idx.shape[0] > max_fit_samples:
-        perm = torch.randperm(idx.shape[0], generator=generator, device=device)[:max_fit_samples]
-        idx = idx[perm]
-    return idx
+    if len(picked) > sampling.max_samples:
+        shuffled = torch.randperm(len(picked), generator=generator, device=device)
+        picked = picked[shuffled[: sampling.max_samples]]
+    return points[picked]
 
 
-def _trim_torch(points, trim_low, trim_high):
-    if points.shape[0] == 0:
-        return points
-    lo = torch.quantile(points, trim_low / 100.0, dim=0)
-    hi = torch.quantile(points, trim_high / 100.0, dim=0)
-    keep = torch.all((points >= lo) & (points <= hi), dim=1)
-    trimmed = points[keep]
-    if trimmed.shape[0] >= max(100, int(0.30 * points.shape[0])):
-        return trimmed
-    return points
+def _trim_outliers(points: torch.Tensor, low: float, high: float) -> torch.Tensor:
+    """Drop pixels outside the given percentiles, unless that leaves too few."""
+    lowest = torch.quantile(points, low / 100.0, dim=0)
+    highest = torch.quantile(points, high / 100.0, dim=0)
+    kept = points[((points >= lowest) & (points <= highest)).all(dim=1)]
+    return kept if len(kept) >= max(100, int(0.30 * len(points))) else points
 
 
-def _mean_cov_torch(points):
+def _measure(
+    lab: torch.Tensor, sampling: _Sampling, seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the mean and covariance of an image's colors."""
+    generator = torch.Generator(device=lab.device).manual_seed(seed)
+    points = _balanced_sample(lab.reshape(-1, 3), sampling, generator)
+    points = _trim_outliers(points, sampling.trim_low, sampling.trim_high)
     mean = points.mean(dim=0)
     centered = points - mean
-    n = points.shape[0]
-    cov = (centered.T @ centered) / max(n - 1, 1)
-    cov = cov + torch.eye(3, device=points.device, dtype=points.dtype) * 1e-4
-    return mean, cov
+    covariance = (centered.T @ centered) / max(len(points) - 1, 1)
+    # The small diagonal keeps single-color images invertible.
+    return mean, covariance + 1e-4 * torch.eye(3, device=lab.device, dtype=lab.dtype)
 
 
-def _sqrtm_psd_torch(matrix, inverse=False):
+def _matrix_power(matrix: torch.Tensor, exponent: float) -> torch.Tensor:
+    """Power of a symmetric matrix, e.g. 0.5 for its square root."""
     values, vectors = torch.linalg.eigh(matrix)
-    values = values.clamp(min=1e-8)
-    values = (1.0 / values.sqrt()) if inverse else values.sqrt()
-    return (vectors * values) @ vectors.T
+    return (vectors * values.clamp(min=1e-8) ** exponent) @ vectors.T
 
 
 class MatchColorsToReferenceNode:
-    """Balanced full-covariance Lab color transfer, running on-device in torch
-    (no OpenCV/numpy CPU round-trip) with a vectorized balanced sampler."""
+    """Give images the overall color distribution (Lab mean and covariance) of a reference."""
 
     RETURN_TYPES = ("IMAGE",)
     RETURN_NAMES = ("matched_frames",)
@@ -139,65 +97,42 @@ class MatchColorsToReferenceNode:
             "seed": ("INT", {"default": 7, "min": 0, "max": 0x7fffffff}),
         }, "optional": {"image_ref": ("IMAGE",)}}
 
-    def match(self, image_target, strength=0.88, max_fit_samples=60000,
-              per_bin_cap=300, bin_L=4.0, bin_ab=6.0, trim_low=0.5, trim_high=99.5, seed=7, image_ref=None):
+    def match(
+        self,
+        image_target: torch.Tensor,
+        strength: float = 0.88,
+        max_fit_samples: int = 60000,
+        per_bin_cap: int = 300,
+        bin_L: float = 4.0,
+        bin_ab: float = 6.0,
+        trim_low: float = 0.5,
+        trim_high: float = 99.5,
+        seed: int = 7,
+        image_ref: torch.Tensor | None = None,
+    ):
         if strength <= 0.0 or image_ref is None:
             return (image_target,)
-
-        device = image_target.device
-        dtype = torch.float32
-        target = image_target.to(device=device, dtype=dtype).clamp(0.0, 1.0)
-        reference = image_ref.to(device=device, dtype=dtype).clamp(0.0, 1.0)
-        n = target.shape[0]
-        if reference.shape[0] not in (1, n):
+        if len(image_ref) not in (1, len(image_target)):
             raise ValueError("Reference batch must contain one image or match the target batch size.")
 
-        tgt_lab_all = _rgb_to_lab_torch(target[..., :3])
-        ref_shared = reference.shape[0] == 1
-        ref_lab_all = _rgb_to_lab_torch(reference[..., :3])
+        target = image_target.to(torch.float32).clamp(0.0, 1.0)
+        reference = image_ref.to(target).clamp(0.0, 1.0)
+        sampling = _Sampling(max_fit_samples, per_bin_cap, bin_L, bin_ab, trim_low, trim_high)
+        references = [
+            _measure(lab, sampling, seed + 2 * index)
+            for index, lab in enumerate(rgb_to_lab(reference[..., :3]))
+        ]
 
-        cached_ref = None
         results = []
-        for i in range(n):
-            gen_ref = torch.Generator(device=device)
-            gen_ref.manual_seed(int(seed) + i * 2)
-            gen_tgt = torch.Generator(device=device)
-            gen_tgt.manual_seed(int(seed) + i * 2 + 1)
+        for index, lab in enumerate(rgb_to_lab(target[..., :3])):
+            ref_mean, ref_covariance = references[index % len(references)]
+            mean, covariance = _measure(lab, sampling, seed + 2 * index + 1)
+            transform = _matrix_power(ref_covariance, 0.5) @ _matrix_power(covariance, -0.5)
+            matched = (lab - mean) @ transform.T + ref_mean
+            matched = matched.clamp(
+                lab.new_tensor((0.0, -128.0, -128.0)), lab.new_tensor((100.0, 127.0, 127.0))
+            )
+            results.append(lab_to_rgb(lab * (1.0 - strength) + matched * strength))
 
-            tgt_lab = tgt_lab_all[i]
-            tgt_points = tgt_lab.reshape(-1, 3)
-
-            if ref_shared and cached_ref is not None:
-                ref_mean, ref_sqrt_cov = cached_ref
-            else:
-                ref_lab = ref_lab_all[0 if ref_shared else i]
-                ref_points = ref_lab.reshape(-1, 3)
-                ref_idx = _balanced_sample_indices(
-                    ref_points, int(max_fit_samples), int(per_bin_cap), float(bin_L), float(bin_ab), gen_ref)
-                ref_fit = _trim_torch(ref_points[ref_idx], float(trim_low), float(trim_high))
-                ref_mean, ref_cov = _mean_cov_torch(ref_fit)
-                ref_sqrt_cov = _sqrtm_psd_torch(ref_cov)
-                if ref_shared:
-                    cached_ref = (ref_mean, ref_sqrt_cov)
-
-            tgt_idx = _balanced_sample_indices(
-                tgt_points, int(max_fit_samples), int(per_bin_cap), float(bin_L), float(bin_ab), gen_tgt)
-            tgt_fit = _trim_torch(tgt_points[tgt_idx], float(trim_low), float(trim_high))
-            tgt_mean, tgt_cov = _mean_cov_torch(tgt_fit)
-            tgt_sqrt_inv = _sqrtm_psd_torch(tgt_cov, inverse=True)
-
-            transform = ref_sqrt_cov @ tgt_sqrt_inv
-            moved = (tgt_points - tgt_mean) @ transform.T + ref_mean
-            moved = torch.stack([
-                moved[:, 0].clamp(0.0, 100.0),
-                moved[:, 1].clamp(-128.0, 127.0),
-                moved[:, 2].clamp(-128.0, 127.0),
-            ], dim=-1).reshape(tgt_lab.shape)
-
-            blended_lab = tgt_lab * (1.0 - float(strength)) + moved * float(strength)
-            out = _lab_to_rgb_torch(blended_lab)
-            if target.shape[-1] == 4:
-                out = torch.cat([out, target[i, ..., 3:4]], dim=-1)
-            results.append(out)
-
-        return (torch.stack(results, dim=0).clamp(0.0, 1.0).to(image_target.dtype),)
+        output = torch.cat([torch.stack(results), target[..., 3:]], dim=-1)
+        return (output.to(image_target.dtype),)
