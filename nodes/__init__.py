@@ -1,10 +1,6 @@
 """Node implementations grouped by domain."""
 
-from .color import (
-    ColorParserNode,
-    AnimationMatchShadeColorNode,
-    MatchColorsToReferenceNode,
-)
+from .color import AnimationMatchShadeColorNode, ColorParserNode, MatchColorsToReferenceNode
 from .image import (
     AlignFramesToRootNode,
     AlignSubjectPoseNode,
@@ -20,53 +16,52 @@ from .image import (
 )
 from .latent import AspectToResolution, SnapToDivisible
 from .model import LoadModel
-from .motion import (
-    TextToMotionT2M,
-)
-from .pixel_art.studio import PixelArtStudioNode
+from .motion import TextToMotionT2M
+from .pixel_art import PixelArtStudioNode
 from .sampling import KSamplerAdvancedDual
 from .save import BatchImageSave, SaveImageSequenceZip
 from .text import DropdownSelectNode
-from .video import (
-    ReplaceAlpha,
-)
+from .video import ReplaceAlpha
 from .wan import (
     ShiftPoseFramesNode,
     UnshiftPoseFramesNode,
-    WANFrameCalculatorNode,
     WANConnectFrames,
+    WANFrameCalculatorNode,
     WANLoopBridge,
-    WANUnloopBridge,
     WANUnconnectFrames,
+    WANUnloopBridge,
 )
 
 __all__ = [
     "AlignFramesToRootNode",
     "AlignSubjectPoseNode",
-    "ShiftPoseFramesNode",
-    "DropdownSelectNode",
+    "AnimationMatchShadeColorNode",
     "AspectToResolution",
-    "SnapToDivisible",
-    "TextToMotionT2M",
     "AutoCropperNode",
     "BatchImageSave",
     "ColorParserNode",
+    "DropdownSelectNode",
     "KSamplerAdvancedDual",
     "LoadFolderAnchorNode",
-    "MatchBackgroundNode",
     "LoadFolderFilteredNode",
     "LoadFolderNode",
     "LoadModel",
+    "MatchBackgroundNode",
+    "MatchColorsToReferenceNode",
+    "PixelArtStudioNode",
     "ReplaceAlpha",
-    "SpriteScaleCalculatorNode",
     "SaveImageSequenceZip",
+    "ShiftPoseFramesNode",
+    "SnapToDivisible",
+    "SpriteScaleCalculatorNode",
     "SpritesheetBuilderNode",
     "StabilizeFramesNode",
-    "UpscalerTensorrtVramSafe",
+    "TextToMotionT2M",
     "UnshiftPoseFramesNode",
-    "WANFrameCalculatorNode",
+    "UpscalerTensorrtVramSafe",
     "WANConnectFrames",
+    "WANFrameCalculatorNode",
     "WANLoopBridge",
-    "WANUnloopBridge",
     "WANUnconnectFrames",
+    "WANUnloopBridge",
 ]

@@ -1,202 +1,175 @@
-"""All-in-one Text to Motion node: generate, preview and export for every backend.
+"""The Text to Motion node: generate a motion, preview it, and save it as FBX.
 
-Importing this module must stay free of setup. Weights, the FBX template and the
-Kimodo worker are fetched or started only by a run that selects a model needing them.
+Loading this module must not download or start anything. Whatever a model needs is set up
+by the first run that selects it.
 """
-
 from __future__ import annotations
 
 import asyncio
 import json
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from aiohttp import web
+from server import PromptServer
 
-from . import hybrid_mamomask, kimodo_nodes
-from .kimodo_nodes import _MODELS_DIR, _t2m_filename
+from . import hybrid_mamomask, kimodo
+from .motion import MODELS_DIR, Motion
 
-try:
-    from aiohttp import web
-    from server import PromptServer
-except ImportError:  # pragma: no cover - outside ComfyUI
-    web = None
-    PromptServer = None
+# Models and the name of the animation in their FBX files. NLF Studio recognizes Kimodo and
+# CAR-T2M files by it, so don't change those.
+FBX_STACK_NAMES = {
+    "Kimodo": "Kimodo_Motion",
+    "HybridMaMoMask": "MotionStreamer",
+    "CAR-T2M": "CAR-T2M_Motion",
+}
+FBX_EXPORTER = Path(__file__).with_name("fbx_export.py")
 
+# The rigged character that Kimodo and CAR-T2M motions are exported on
+TEMPLATE_REPO = "tencent/HY-Motion-1.0"
+TEMPLATE_REVISION = "620dd559f8d964aac2f82f1204fe6a35ad8ad14d"
+TEMPLATE_FILE = "assets/wooden_models/boy_Rigging_smplx_tex.fbx"
+TEMPLATE_DIR = MODELS_DIR / "text_to_motion"
+# For each joint of the character, the matching one of Kimodo's and CAR-T2M's 30 joints
+TEMPLATE_JOINTS = [0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29, 4, 10, 16, 6, 11, 17, 12, 18, 13, 19]
 
-MODEL_TYPES = ["Kimodo", "HybridMaMoMask", "CAR-T2M"]
-# SOMA-30 joint order (Kimodo, CAR-T2M) -> SMPL-22 order of the FBX template.
-SOMA30_FOR_SMPL22 = [
-    0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29,
-    4, 10, 16, 6, 11, 17, 12, 18, 13, 19,
-]
-FBX_WORKER = Path(__file__).resolve().parent / "kimodo_fbx_worker.py"
-# nlf_studio identifies a renamed FBX's source by these names; keep them stable.
-FBX_STACK_NAMES = {"Kimodo": "Kimodo_Motion", "CAR-T2M": "CAR-T2M_Motion"}
-
-# Rigged character that Kimodo and CAR-T2M motions are exported onto.
-FBX_TEMPLATE_REPO = "tencent/HY-Motion-1.0"
-FBX_TEMPLATE_REVISION = "620dd559f8d964aac2f82f1204fe6a35ad8ad14d"
-FBX_TEMPLATE_FILE = "assets/wooden_models/boy_Rigging_smplx_tex.fbx"
-FBX_TEMPLATE_DIR = _MODELS_DIR / "text_to_motion"
-
-_T2M_EXPORTS = {}
-_T2M_EXPORTS_LOCK = threading.Lock()
-_T2M_EXPORT_TTL = 60 * 60
+RESULT_LIFETIME = 60 * 60  # seconds during which a result can be saved as FBX
 
 
 @dataclass
-class TextToMotionData:
-    backend: str
-    motion: object
+class _Result:
+    created: float
+    model_type: str
+    motion: Motion
+    filename_prefix: str
+
+    @property
+    def is_expired(self) -> bool:
+        return time.time() - self.created > RESULT_LIFETIME
 
 
-def _preview_json(motion) -> dict:
-    return {
-        "xyz": np.asarray(motion.xyz, dtype=np.float32).reshape(-1).tolist(),
-        "num_frames": int(motion.xyz.shape[0]),
-        "num_joints": int(motion.xyz.shape[1]),
-        "fps": float(motion.fps),
-        "text": motion.text,
-        "bones": getattr(motion, "bones", hybrid_mamomask._BONES_22),
-    }
+_results: dict[str, _Result] = {}
 
 
-def _ensure_fbx_template() -> Path:
-    path = FBX_TEMPLATE_DIR / FBX_TEMPLATE_FILE
+def _remember(result: _Result) -> str:
+    """Keep a result for the Save FBX button and return the token to ask for it."""
+    for token in [token for token, old in _results.items() if old.is_expired]:
+        del _results[token]
+    token = uuid.uuid4().hex
+    _results[token] = result
+    return token
+
+
+def _ensure_template() -> Path:
+    path = TEMPLATE_DIR / TEMPLATE_FILE
     if not path.exists():
         from huggingface_hub import hf_hub_download
 
-        print(f"[Text to Motion] Downloading the FBX template from {FBX_TEMPLATE_REPO}", flush=True)
+        print(f"[Text to Motion] Downloading the FBX template from {TEMPLATE_REPO}", flush=True)
         hf_hub_download(
-            FBX_TEMPLATE_REPO, FBX_TEMPLATE_FILE, revision=FBX_TEMPLATE_REVISION, local_dir=str(FBX_TEMPLATE_DIR)
+            TEMPLATE_REPO, TEMPLATE_FILE, revision=TEMPLATE_REVISION, local_dir=TEMPLATE_DIR
         )
     return path
 
 
-def _write_soma_fbx(motion, stack_name: str, output_path: Path) -> None:
-    """Export a SOMA-30 motion in a short-lived process: the FBX SDK can segfault at exit."""
-    template_path = _ensure_fbx_template()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="t2m_fbx_") as work_dir:
-        motion_path = Path(work_dir) / "motion.npz"
-        np.savez(
-            motion_path,
-            rotations=np.asarray(motion.global_rot_mats, dtype=np.float32)[:, SOMA30_FOR_SMPL22],
-            translations=np.asarray(motion.root_positions, dtype=np.float32),
-            fps=np.asarray([float(motion.fps)], dtype=np.float32),
-        )
-        worker = subprocess.run(
-            [sys.executable, str(FBX_WORKER), str(motion_path), str(output_path), stack_name, str(template_path)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-    if worker.stdout:
-        print(worker.stdout.rstrip(), flush=True)
-    if worker.stderr:
-        print(worker.stderr.rstrip(), file=sys.stderr, flush=True)
-    if worker.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1024:
-        raise RuntimeError(f"FBX export failed: {output_path}")
+def _export_fbx(result: _Result) -> bytes:
+    motion = result.motion
+    arrays = {"fps": motion.fps, "positions": motion.positions, "parents": motion.parents}
+    template = []
+    if motion.rotations is not None:
+        arrays["rotations"] = motion.rotations[:, TEMPLATE_JOINTS]
+        arrays["root_positions"] = motion.root_positions
+        template = [str(_ensure_template())]
+
+    with tempfile.TemporaryDirectory(prefix="t2m_fbx_") as folder:
+        motion_path, fbx_path = Path(folder) / "motion.npz", Path(folder) / "motion.fbx"
+        np.savez(motion_path, **arrays)
+        stack_name = FBX_STACK_NAMES[result.model_type]
+        command = [sys.executable, str(FBX_EXPORTER), str(motion_path), str(fbx_path), stack_name]
+        if subprocess.run(command + template, timeout=180).returncode != 0:
+            raise RuntimeError("FBX export failed (see the ComfyUI log)")
+        return fbx_path.read_bytes()
 
 
-def _write_hybrid_fbx(motion, output_path: Path) -> None:
+def _fbx_filename(prefix: str, tz_offset: float | None) -> str:
+    """Return a name like motion-dec-22-2026-21-15-32.fbx.
 
-    exporter = hybrid_mamomask._load_module_from_path(
-        "text_to_motion_hybrid_mamomask_fbx_export", hybrid_mamomask._LOCAL_FBX_LIB
-    )
-    rot_matrices, _root_trans = hybrid_mamomask._get_rot_matrices_from_motion(
-        motion.motion_263_denorm, hybrid_mamomask.MODELS_DIR
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    ok = exporter.write_fbx_from_positions(
-        template_fbx_path="",  # unused: this exporter builds its own skeleton
-        xyz=motion.xyz,
-        save_path=str(output_path),
-        fps=float(motion.fps),
-        scale=100.0,
-        rot_matrices=rot_matrices,
-        source_name="HybridMaMoMask",
-        source_key="HYBRID_MAMOMASK",
-    )
-    if not ok or not output_path.exists() or output_path.stat().st_size < 1024:
-        raise RuntimeError(f"FBX export failed: {output_path}")
-
-    for sidecar in (Path(str(output_path) + ".png"), output_path.parent / (output_path.stem + ".fbm")):
-        if sidecar.is_dir():
-            shutil.rmtree(sidecar, ignore_errors=True)
-        elif sidecar.exists():
-            sidecar.unlink()
+    tz_offset is the browser's Date.getTimezoneOffset(), so that the name has the user's
+    local time even if the server runs on UTC.
+    """
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", prefix).strip("_")[:48] or "motion"
+    local = time.localtime() if tz_offset is None else time.gmtime(time.time() - tz_offset * 60)
+    return f"{stem}-{time.strftime('%b-%d-%Y-%H-%M-%S', local).lower()}.fbx"
 
 
-def _remember_motion(data: TextToMotionData, filename_prefix: str) -> str:
-    token = uuid.uuid4().hex
-    now = time.time()
-    with _T2M_EXPORTS_LOCK:
-        stale = [key for key, (created, _, _) in _T2M_EXPORTS.items()
-                 if now - created > _T2M_EXPORT_TTL]
-        for key in stale:
-            _T2M_EXPORTS.pop(key, None)
-        _T2M_EXPORTS[token] = (now, data, filename_prefix)
-    return token
-
-
-def _get_motion(token: str):
-    with _T2M_EXPORTS_LOCK:
-        entry = _T2M_EXPORTS.get(token)
-    if not entry or time.time() - entry[0] > _T2M_EXPORT_TTL:
-        return None
-    return entry[1], entry[2]
-
-
-def _export_bytes(token: str, tz_offset: float | None = None):
-    entry = _get_motion(token)
-    if entry is None:
-        raise KeyError("This Text to Motion result has expired. Run the node again.")
-    data, filename_prefix = entry
-    filename = _t2m_filename(filename_prefix, tz_offset)
-    temp_dir = Path(tempfile.mkdtemp(prefix="text_to_motion_download_"))
-    output_path = temp_dir / filename
+@PromptServer.instance.routes.post("/text_to_motion/export_fbx")
+async def export_fbx(request: web.Request) -> web.Response:
+    body = await request.json()
+    token, tz_offset = body.get("token"), body.get("tz_offset")
+    if not token:
+        return web.json_response({"error": "Missing Text to Motion export token."}, status=400)
+    result = _results.get(token)
+    if result is None or result.is_expired:
+        message = "This Text to Motion result has expired. Run the node again."
+        return web.json_response({"error": message}, status=404)
+    if not isinstance(tz_offset, (int, float)) or abs(tz_offset) > 24 * 60:
+        tz_offset = None
     try:
-        if data.backend in FBX_STACK_NAMES:
-            _write_soma_fbx(data.motion, FBX_STACK_NAMES[data.backend], output_path)
-        elif data.backend == "HybridMaMoMask":
-            _write_hybrid_fbx(data.motion, output_path)
-        else:
-            raise RuntimeError(f"Unknown Text to Motion backend: {data.backend}")
-        return filename, output_path.read_bytes()
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        data = await asyncio.to_thread(_export_fbx, result)
+    except Exception as error:
+        traceback.print_exc()
+        return web.json_response({"error": str(error)}, status=500)
+    filename = _fbx_filename(result.filename_prefix, tz_offset)
+    return web.Response(
+        body=data,
+        content_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _preview(motion: Motion) -> str:
+    frames, joints, _ = motion.positions.shape
+    return json.dumps(
+        {
+            "xyz": motion.positions.reshape(-1).tolist(),
+            "num_frames": frames,
+            "num_joints": joints,
+            "fps": float(motion.fps),
+            "text": motion.text,
+            "bones": [(p, joint) for joint, p in enumerate(motion.parents) if p >= 0],
+        }
+    )
 
 
 class TextToMotionT2M:
-    """Merged T2M generator, preview, and on-demand FBX export."""
+    """Generate a motion from text with one of three models, preview it and save it as FBX."""
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model_type": (MODEL_TYPES, {"default": "Kimodo"}),
+                "model_type": (list(FBX_STACK_NAMES), {"default": "Kimodo"}),
                 "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
                 "seed": ("INT", {"default": 42, "min": 0, "max": 0x7FFFFFFF}),
                 "filename_prefix": ("STRING", {"default": "motion"}),
             },
             "optional": {
-                # Kimodo controls.
+                # Kimodo
                 "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5}),
-                "path_shape": (kimodo_nodes.PATH_SHAPES, {"default": "none",
+                "path_shape": (kimodo.PATH_SHAPES, {"default": "none",
                                 "tooltip": "Optional root path on the ground. none = model decides."}),
                 "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1}),
                 "text_guidance": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 6.0, "step": 0.1}),
 
-                # HybridMaMoMask controls.
+                # HybridMaMoMask
                 "duration_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 9.8, "step": 0.2,
                                                    "tooltip": "0 uses HybridMaMoMask's length estimator."}),
                 "timesteps": ("INT", {"default": 18, "min": 1, "max": 64}),
@@ -206,7 +179,7 @@ class TextToMotionT2M:
                 "topk_filter_thres": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "gsample": ("BOOLEAN", {"default": False}),
 
-                # CAR-T2M controls.
+                # CAR-T2M
                 "car_path_shape": (["static", "straight", "left", "right", "s_curve", "zigzag"],
                                     {"default": "straight"}),
                 "car_path_length": ("FLOAT", {"default": 6.0, "min": 1.0, "max": 12.0, "step": 0.5}),
@@ -240,71 +213,32 @@ class TextToMotionT2M:
         car_path_length=6.0,
         path_amplitude=1.5,
     ):
-        model_type = str(model_type)
-        if model_type in FBX_STACK_NAMES:
-            _ensure_fbx_template()  # now, so Save FBX is instant later
         if model_type == "Kimodo":
-            motion = kimodo_nodes.generate_motion(
-                text, duration, path_shape, path_length, seed, text_guidance
+            _ensure_template()  # now, so that Save FBX doesn't have to wait for it
+            motion = kimodo.generate_motion(
+                text, seed, duration, path_shape, path_length, text_guidance
             )
-            data = TextToMotionData(model_type, motion)
         elif model_type == "HybridMaMoMask":
             motion = hybrid_mamomask.generate_motion(
                 text,
                 seed,
-                duration_seconds=duration_seconds,
-                timesteps=timesteps,
-                cond_scale=cond_scale,
-                res_cond_scale=res_cond_scale,
-                temperature=temperature,
-                topk_filter_thres=topk_filter_thres,
-                gsample=gsample,
-            )
-            data = TextToMotionData(model_type, motion)
-        elif model_type == "CAR-T2M":
-            from . import car_t2m  # imports CLIP; only pay for it when used
-
-            motion = car_t2m.generate_motion(
-                text,
-                car_path_shape,
-                car_path_length,
-                path_amplitude,
-                seed,
+                duration_seconds,
+                timesteps,
+                cond_scale,
+                res_cond_scale,
                 temperature,
+                topk_filter_thres,
+                gsample,
             )
-            data = TextToMotionData(model_type, motion)
+        elif model_type == "CAR-T2M":
+            from . import car_t2m  # imports CLIP, so only when needed
+
+            _ensure_template()
+            motion = car_t2m.generate_motion(
+                text, seed, car_path_shape, car_path_length, path_amplitude, temperature
+            )
         else:
             raise ValueError(f"Unknown Text to Motion model type: {model_type}")
 
-        token = _remember_motion(data, filename_prefix)
-        return {
-            "ui": {
-                "motion_data": [json.dumps(_preview_json(data.motion))],
-                "t2m_export_token": [token],
-            },
-            "result": (),
-        }
-
-
-if PromptServer is not None and web is not None:
-    @PromptServer.instance.routes.post("/text_to_motion/export_fbx")
-    async def text_to_motion_export_fbx(request):
-        try:
-            body = await request.json()
-            token = str(body.get("token", ""))
-            if not token:
-                return web.json_response({"error": "Missing Text to Motion export token."}, status=400)
-            tz_offset = body.get("tz_offset")
-            if not isinstance(tz_offset, (int, float)) or abs(tz_offset) > 24 * 60:
-                tz_offset = None
-            filename, data = await asyncio.to_thread(_export_bytes, token, tz_offset)
-            return web.Response(
-                body=data,
-                content_type="application/octet-stream",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
-        except Exception as exc:
-            print(f"[Text to Motion] On-demand FBX export failed: {exc}", file=sys.stderr, flush=True)
-            return web.json_response({"error": str(exc)}, status=500)
+        token = _remember(_Result(time.time(), model_type, motion, filename_prefix))
+        return {"ui": {"motion_data": [_preview(motion)], "t2m_export_token": [token]}}

@@ -17,27 +17,33 @@ from .velocity_utils import skeleton_parents_np
 HEADING_OFFSET = -1.3499
 
 
-def rotate_joints_to_heading(
-    posed_joints: np.ndarray,
-    root_positions: np.ndarray,
-    global_root_heading: np.ndarray,
-    heading_offset: float = HEADING_OFFSET,
+def heading_rotations(
+    global_root_heading: np.ndarray, heading_offset: float = HEADING_OFFSET
 ) -> np.ndarray:
-    """Rotate each frame's joints around the root by
-    `atan2(heading_cs) + heading_offset`. Required because
-    KimodoMotionRep.inverse returns joints in the canonical body frame
-    and the recompose pipeline writes the world heading into the
-    feats369 heading channel rather than into the rot6d."""
+    """Return each frame's rotation by `atan2(heading_cs) + heading_offset` around Y."""
     theta = np.arctan2(global_root_heading[:, 1],
                        global_root_heading[:, 0]) + heading_offset
     c, s = np.cos(theta), np.sin(theta)
-    R = np.zeros((posed_joints.shape[0], 3, 3), dtype=np.float32)
+    R = np.zeros((len(theta), 3, 3), dtype=np.float32)
     R[:, 0, 0] = c
     R[:, 0, 2] = -s
     R[:, 1, 1] = 1.0
     R[:, 2, 0] = s
     R[:, 2, 2] = c
+    return R
+
+
+def rotate_joints_to_heading(
+    posed_joints: np.ndarray,
+    root_positions: np.ndarray,
+    global_root_heading: np.ndarray,
+) -> np.ndarray:
+    """Rotate each frame's joints around the root to its heading. Required because
+    KimodoMotionRep.inverse returns joints in the canonical body frame
+    and the recompose pipeline writes the world heading into the
+    feats369 heading channel rather than into the rot6d."""
     offsets = posed_joints - root_positions[:, None, :]
+    R = heading_rotations(global_root_heading)
     return root_positions[:, None, :] + np.einsum("tij,tkj->tki", R, offsets)
 
 

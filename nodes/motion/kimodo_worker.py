@@ -1,12 +1,11 @@
-"""Kimodo generation worker.
+"""Generates motions with Kimodo in a process of its own. Started by kimodo.py.
 
-Runs inside the separate Kimodo venv (kimodo pins transformers==5.1.0, which
-would break other ComfyUI nodes). The ComfyUI node talks to this process over
-stdin/stdout, one JSON object per line. The model stays loaded between
-requests; the process exits by itself after KIMODO_IDLE_SECONDS of inactivity
-to give the VRAM back (~17 GB, mostly the Llama-3-8B text encoder).
+Kimodo pins a transformers version that would break other ComfyUI nodes, and it holds about
+17 GB of VRAM, mostly for its text encoder. This process may run in a separate venv, keeps
+the model loaded between requests, and exits when idle to free the memory.
+
+Requests and replies are JSON objects on stdin and stdout, one per line.
 """
-
 from __future__ import annotations
 
 import json
@@ -15,148 +14,108 @@ import select
 import sys
 import time
 import traceback
+from functools import lru_cache
 
-os.environ.setdefault("TEXT_ENCODER_MODE", "local")
-os.environ.setdefault("LOCAL_CACHE", "True")
-
-_OUT = sys.stdout
-sys.stdout = sys.stderr  # library prints must not corrupt the JSON channel
-
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
+import numpy as np
+import torch
 
 IDLE_SECONDS = int(os.environ.get("KIMODO_IDLE_SECONDS", "900"))
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-_model = None
-_model_name = None
-
-
-def send(obj: dict) -> None:
-    _OUT.write(json.dumps(obj) + "\n")
-    _OUT.flush()
+DENOISING_STEPS = 100
+PATH_GUIDANCE = 2.0
 
 
-def get_model(name: str):
-    global _model, _model_name
-    if _model is not None and _model_name == name:
-        return _model
+@lru_cache(maxsize=1)
+def load_checkpoint(name: str):
     from kimodo import load_model
 
-    _model = None
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    t0 = time.time()
-    print(f"[Kimodo worker] loading {name} on {DEVICE}", flush=True)
-    _model = load_model(name, device=DEVICE, default_family="Kimodo")
-    _model_name = name
-    print(f"[Kimodo worker] loaded in {time.time() - t0:.1f}s (fps={_model.fps})", flush=True)
-    return _model
+    started = time.time()
+    print(f"[Kimodo worker] Loading {name} on {DEVICE}")
+    model = load_model(name, device=DEVICE, default_family="Kimodo")
+    print(f"[Kimodo worker] Loaded in {time.time() - started:.1f}s")
+    return model
 
 
-def _squeeze(v):
-    v = np.asarray(v)
-    return v[0] if v.ndim > 0 and v.shape[0] == 1 else v
-
-
-def generate(req: dict) -> dict:
+def path_constraints(model, path: list, frame_count: int) -> list:
+    """Make the character pass the (x, z) points of the path at evenly spaced frames."""
     from kimodo.constraints import Root2DConstraintSet
+
+    if not path:
+        return []
+    last = frame_count - 1
+    # A short motion can have several points in one frame; the last of them counts.
+    points = {round(i / (len(path) - 1) * last): point for i, point in enumerate(path)}
+    frames = torch.tensor(list(points))
+    positions = torch.tensor(list(points.values()), dtype=torch.float32, device=DEVICE)
+    return [Root2DConstraintSet(model.skeleton, frames, positions)]
+
+
+def generate(request: dict) -> dict:
     from kimodo.skeleton.registry import build_skeleton
     from kimodo.tools import seed_everything
 
-    model = get_model(req["model"])
-    fps = float(model.fps)
-    num_frames = max(8, int(round(float(req["duration"]) * fps)))
-
-    constraints = []
-    waypoints = req.get("waypoints") or []
-    if waypoints:
-        frames = sorted({min(num_frames - 1, int(round(f * (num_frames - 1)))) for f, _, _ in waypoints})
-        by_frame = {min(num_frames - 1, int(round(f * (num_frames - 1)))): (x, z) for f, x, z in waypoints}
-        constraints.append(
-            Root2DConstraintSet(
-                model.skeleton,
-                torch.tensor(frames),
-                torch.tensor([by_frame[f] for f in frames], dtype=torch.float32, device=DEVICE),
-            )
-        )
-
-    seed_everything(int(req["seed"]))
+    model = load_checkpoint(request["checkpoint"])
+    frame_count = max(8, round(request["duration"] * model.fps))
+    constraints = path_constraints(model, request["path"], frame_count)
+    seed_everything(request["seed"])
     with torch.no_grad():
-        out = model(
-            req["prompt"],
-            num_frames,
-            num_denoising_steps=int(req["steps"]),
+        output = model(
+            request["text"],
+            frame_count,
+            num_denoising_steps=DENOISING_STEPS,
             constraint_lst=constraints,
-            cfg_weight=[float(req["cfg_text"]), float(req["cfg_constraint"])],
+            cfg_weight=[request["text_guidance"], PATH_GUIDANCE],
             num_samples=1,
             return_numpy=True,
-            post_processing=bool(req["postprocess"]),
-            progress_bar=lambda it, *a, **k: it,
+            post_processing=True,
+            progress_bar=lambda steps, *_, **__: steps,
         )
-    out = {k: _squeeze(v) for k, v in out.items() if hasattr(v, "shape")}
 
-    # Reduce to the 30-joint SOMA body (drops finger joints): this is the
-    # model's native skeleton and the one the FBX rig mapping expects.
-    # The model returns the 77-joint SOMA skeleton (relaxed hands added); pick
-    # the 30 body joints by name.
-    skel30 = build_skeleton(30)
-    n_out = int(out["posed_joints"].shape[-2])
-    if n_out == len(skel30.bone_order_names):
-        idx = list(range(n_out))
-    elif n_out == len(skel30.somaskel77.bone_order_names):
-        idx = skel30.get_skel_slice(skel30.somaskel77)
-    else:
-        raise RuntimeError(f"Unexpected joint count from Kimodo: {n_out}")
-    names = list(skel30.bone_order_names)
-    parent_names = dict(skel30.bone_order_names_with_parents)
-    parents = [names.index(parent_names[n]) if parent_names[n] else -1 for n in names]
+    def first_sample(name: str) -> np.ndarray:
+        values = np.asarray(output[name], dtype=np.float32)
+        return values[0] if len(values) == 1 else values
 
-    path = req["out"]
+    # Kimodo adds relaxed hands, which makes 77 joints. The FBX character has no fingers,
+    # so keep the 30 joints of the body.
+    body = build_skeleton(30)
+    names = list(body.bone_order_names)
+    parent_names = dict(body.bone_order_names_with_parents)
+    positions, rotations = first_sample("posed_joints"), first_sample("global_rot_mats")
+    if positions.shape[1] == len(body.somaskel77.bone_order_names):
+        joints = body.get_skel_slice(body.somaskel77)
+        positions, rotations = positions[:, joints], rotations[:, joints]
+    elif positions.shape[1] != len(names):
+        raise RuntimeError(f"Unexpected joint count from Kimodo: {positions.shape[1]}")
+
     np.savez(
-        path,
-        posed_joints=out["posed_joints"][:, idx].astype(np.float32),
-        global_rot_mats=out["global_rot_mats"][:, idx].astype(np.float32),
-        root_positions=out["root_positions"].astype(np.float32),
-        foot_contacts=out.get("foot_contacts", np.zeros((num_frames, 4))).astype(np.float32),
-        parents=np.asarray(parents, dtype=np.int64),
-        fps=np.asarray([fps], dtype=np.float32),
+        request["output_path"],
+        positions=positions,
+        rotations=rotations,
+        root_positions=first_sample("root_positions"),
+        parents=[names.index(parent_names[n]) if parent_names[n] else -1 for n in names],
     )
-    return {"ok": True, "path": path, "frames": num_frames, "fps": fps}
+    return {"fps": float(model.fps)}
 
 
-def main() -> int:
-    send({"ready": True, "pid": os.getpid()})
-    last = time.time()
-    while True:
-        remaining = IDLE_SECONDS - (time.time() - last)
-        if remaining <= 0:
-            print("[Kimodo worker] idle timeout, exiting to free VRAM", flush=True)
-            return 0
-        ready, _, _ = select.select([sys.stdin], [], [], remaining)
-        if not ready:
-            continue
+def main() -> None:
+    # Kimodo prints to stdout too, so keep that apart from the replies.
+    replies, sys.stdout = sys.stdout, sys.stderr
+
+    def send(reply: dict) -> None:
+        print(json.dumps(reply), file=replies, flush=True)
+
+    send({"ready": True})
+    while select.select([sys.stdin], [], [], IDLE_SECONDS)[0]:
         line = sys.stdin.readline()
-        if not line:
-            return 0
-        line = line.strip()
-        if not line:
-            continue
-        last = time.time()
+        if not line:  # ComfyUI has exited
+            return
         try:
-            req = json.loads(line)
-            if req.get("cmd") == "quit":
-                send({"ok": True})
-                return 0
-            if req.get("cmd") == "ping":
-                send({"ok": True, "loaded": _model_name})
-                continue
-            send(generate(req))
-        except Exception as exc:  # report, keep serving
+            send(generate(json.loads(line)))
+        except Exception as error:
             traceback.print_exc()
-            send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        last = time.time()
+            send({"error": f"{type(error).__name__}: {error}"})
+    print("[Kimodo worker] Idle, exiting to free VRAM")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

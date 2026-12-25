@@ -1,14 +1,15 @@
+"""ComfyUI entry point: lists the nodes and starts the bundled Model-Downloader."""
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from .nodes import (
     AlignFramesToRootNode,
     AlignSubjectPoseNode,
+    AnimationMatchShadeColorNode,
+    AspectToResolution,
     AutoCropperNode,
     BatchImageSave,
-    TextToMotionT2M,
     ColorParserNode,
-    PixelArtStudioNode,
     DropdownSelectNode,
     KSamplerAdvancedDual,
     LoadFolderAnchorNode,
@@ -16,23 +17,23 @@ from .nodes import (
     LoadFolderNode,
     LoadModel,
     MatchBackgroundNode,
-    AnimationMatchShadeColorNode,
     MatchColorsToReferenceNode,
+    PixelArtStudioNode,
     ReplaceAlpha,
     SaveImageSequenceZip,
-    AspectToResolution,
-    SnapToDivisible,
-    SpritesheetBuilderNode,
-    SpriteScaleCalculatorNode,
-    StabilizeFramesNode,
-    UpscalerTensorrtVramSafe,
     ShiftPoseFramesNode,
+    SnapToDivisible,
+    SpriteScaleCalculatorNode,
+    SpritesheetBuilderNode,
+    StabilizeFramesNode,
+    TextToMotionT2M,
     UnshiftPoseFramesNode,
-    WANFrameCalculatorNode,
+    UpscalerTensorrtVramSafe,
     WANConnectFrames,
+    WANFrameCalculatorNode,
     WANLoopBridge,
-    WANUnloopBridge,
     WANUnconnectFrames,
+    WANUnloopBridge,
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -101,28 +102,21 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WAN Unconnect Frames": "WAN Unconnect Frames",
 }
 
-WEB_DIRECTORY = str(Path(__file__).parent.joinpath("web"))
+WEB_DIRECTORY = "./web"
 
 
-def _load_model_downloader():
-    model_downloader_path = Path(__file__).parent / "Model-Downloader" / "__init__.py"
-    if not model_downloader_path.exists():
+def _load_model_downloader() -> None:
+    # Its folder name has a dash, so a normal import doesn't work.
+    path = Path(__file__).parent / "Model-Downloader" / "__init__.py"
+    if not path.exists():
         return
-
-    spec = spec_from_file_location(
-        "link_comfy_nodes.model_downloader", model_downloader_path
-    )
-    if not spec or not spec.loader:
-        return
-
     try:
-        module = module_from_spec(spec)
-        spec.loader.exec_module(module)
-    except Exception as exc:
-        print(f"Failed to load Model-Downloader: {exc}")
+        spec = spec_from_file_location("link_comfy_nodes.model_downloader", path)
+        spec.loader.exec_module(module_from_spec(spec))
+    except Exception as error:
+        print(f"Failed to load Model-Downloader: {error}")
 
 
 _load_model_downloader()
-
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

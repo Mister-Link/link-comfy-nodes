@@ -1,11 +1,198 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 import torch
 from nodes import MAX_RESOLUTION
 
 from .body_joints import Body, character_body, load_detector, scale_between, skeleton_body
+
+INTERPOLATION = {
+    "nearest-exact": cv2.INTER_NEAREST,
+    "bilinear": cv2.INTER_LINEAR,
+    "area": cv2.INTER_AREA,
+    "bicubic": cv2.INTER_CUBIC,
+    "lanczos": cv2.INTER_LANCZOS4,
+}
+SKELETON_BACKGROUND = 20  # skeleton renders have a background at most this bright (0-255)
+
+Box = tuple[int, int, int, int]  # x0, y0, x1, y1, including the last pixel
+
+
+@dataclass
+class _Figure:
+    """A subject or pose, measured in its own image."""
+
+    mask: np.ndarray
+    box: Box
+    head: tuple[float, float]  # from the outline, for when the joints cannot be found
+    body: Body
+
+
+def _edge_color(image: np.ndarray) -> np.ndarray:
+    border = np.concatenate([image[0], image[-1], image[:, 0], image[:, -1]])
+    return np.median(border, axis=0).astype(np.float32)
+
+
+def _is_skeleton(pose: np.ndarray) -> bool:
+    """Tell skeleton renders from character frames by their nearly black background."""
+    brightness = _edge_color(pose)[:3] @ np.array([0.299, 0.587, 0.114])
+    return float(brightness) <= SKELETON_BACKGROUND / 255
+
+
+def _character_mask(image: np.ndarray) -> np.ndarray:
+    """Return the largest area that differs from the background."""
+    distance = np.linalg.norm(image.astype(np.float32) - _edge_color(image), axis=2)
+    mask = (distance > 18.0 / 255.0).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    if count <= 1:
+        return mask.astype(bool)
+    return labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+
+
+def _skeleton_mask(image: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor((image * 255.0).clip(0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    return gray > SKELETON_BACKGROUND
+
+
+def _bounding_box(mask: np.ndarray) -> Box:
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        raise ValueError("Could not find foreground content in the input image")
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def _character_head(mask: np.ndarray, box: Box) -> tuple[float, float]:
+    """Estimate the head position from the outline, whichever way the character faces."""
+    _, top, _, bottom = box
+    head_height = max(1, round((bottom - top + 1) * 0.18))
+    _, xs = np.where(mask[top : top + head_height])
+    return float(xs.mean()), top + (bottom - top) * 0.18
+
+
+def _skeleton_head(mask: np.ndarray) -> tuple[float, float]:
+    """Find the face drawn above the body, or else the top end of the body."""
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    areas, tops = stats[:, cv2.CC_STAT_AREA], stats[:, cv2.CC_STAT_TOP]
+    body = 1 + int(np.argmax(areas[1:]))
+    # Relative to the body, so that specks from resized landmarks do not count.
+    minimum_area = max(4, areas[body] * 0.005)
+    faces = [i for i in range(1, count) if tops[i] < tops[body] and areas[i] >= minimum_area]
+    if faces:
+        x, y = centroids[max(faces, key=lambda i: areas[i])]
+        return float(x), float(y)
+
+    # Some renderers join the head to the skeleton.
+    head_height = max(1, round(stats[body, cv2.CC_STAT_HEIGHT] * 0.04))
+    ys, xs = np.where(labels[tops[body] : tops[body] + head_height] == body)
+    return float(xs.mean()), float(tops[body] + ys.mean())
+
+
+def _measure_character(image: np.ndarray, detector) -> _Figure:
+    mask = _character_mask(image)
+    box = _bounding_box(mask)
+    body = character_body(detector, image, box) if detector else Body()
+    return _Figure(mask, box, _character_head(mask, box), body)
+
+
+def _measure_pose(pose: np.ndarray, detector) -> _Figure | None:
+    """Measure a skeleton render or a character frame; None if the frame is blank."""
+    if not _is_skeleton(pose):
+        return _measure_character(pose, detector) if _character_mask(pose).any() else None
+    mask = _skeleton_mask(pose)
+    if not mask.any():
+        return None
+    body = skeleton_body(pose)
+    body.head = _skeleton_head(mask)
+    return _Figure(mask, _bounding_box(mask), body.head, body)
+
+
+def _match(subject: _Figure, pose: _Figure) -> tuple[float, float, float]:
+    """Return the scale and x, y offset that give the subject the pose's size and head position."""
+    scale = scale_between(subject.body, pose.body)
+    if scale is None:
+        subject_height = subject.box[3] - subject.head[1]
+        pose_height = pose.box[3] - pose.head[1]
+        if subject_height <= 0 or pose_height <= 0:
+            raise ValueError("Align Subject & Pose needs visible body content below each face")
+        scale = pose_height / subject_height
+    if subject.body.head and pose.body.head:
+        subject_head, pose_head = subject.body.head, pose.body.head
+    else:
+        subject_head, pose_head = subject.head, pose.head
+    return (
+        scale,
+        pose_head[0] - scale * subject_head[0],
+        pose_head[1] - scale * subject_head[1],
+    )
+
+
+def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[np.ndarray]:
+    """Match every subject to its poses; the shorter batch repeats.
+
+    A subject with several poses gets the median. One that only meets blank frames is
+    matched to all the others.
+    """
+    matches = []
+    for s, subject in enumerate(subjects):
+        pairs = range(s, max(len(subjects), len(poses)), len(subjects))
+        paired = [poses[i % len(poses)] for i in pairs]
+        targets = [p for p in paired if p is not None] or [p for p in poses if p is not None]
+        matches.append(np.median([_match(subject, pose) for pose in targets], axis=0))
+    return matches
+
+
+def _fit_canvas(
+    subjects: list[_Figure],
+    matches: list[np.ndarray],
+    poses: list[_Figure | None],
+    size: tuple[int, int],
+    pad_factor: float,
+) -> tuple[float, float, float]:
+    """Return one scale and x, y offset that fit all subjects and poses on the canvas."""
+
+    def corners(box: Box) -> np.ndarray:
+        # Boxes name the outermost pixels; extend them to the edges of those.
+        return np.asarray(box).reshape(2, 2) + [[-0.5], [0.5]]
+
+    boxes = [corners(pose.box) for pose in poses if pose is not None]
+    for subject, (scale, dx, dy) in zip(subjects, matches, strict=True):
+        boxes.append(corners(subject.box) * scale + [dx, dy])
+    low = np.min([box[0] for box in boxes], axis=0)
+    high = np.max([box[1] for box in boxes], axis=0)
+
+    span = high - low
+    padding = pad_factor * min(span)
+    fit = min(size / (span + padding))
+    dx, dy = (np.array(size) - 1) / 2 - fit * (low + high) / 2
+    return fit, dx, dy
+
+
+def _place(
+    image: np.ndarray, transform, size: tuple[int, int], interpolation: int, fill: np.ndarray
+) -> np.ndarray:
+    scale, dx, dy = transform
+    return cv2.warpAffine(
+        image,
+        np.array([[scale, 0.0, dx], [0.0, scale, dy]]),
+        size,
+        flags=interpolation,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=fill.tolist(),
+    )
+
+
+def _wan_size(width: int, height: int) -> tuple[int, int]:
+    """Same as WanVideoImageResizeToClosest: keep the area and aspect on a 16-pixel grid."""
+    area, aspect = width * height, height / width
+    return (
+        max(16, int(np.sqrt(area / aspect) // 16) * 16),
+        max(16, int(np.sqrt(area * aspect) // 16) * 16),
+    )
 
 
 class AlignSubjectPoseNode:
@@ -14,9 +201,8 @@ class AlignSubjectPoseNode:
     Size comes from bone lengths, so crouched and jumping poses keep the right scale.
     If the joints cannot be found, the outlines are compared instead.
 
-    Return one image per subject. For a subject paired with several poses,
-    use the median transform of its nonblank frames. Frame all visible subjects
-    and skeletons together so the crop stays fixed throughout the batch.
+    Returns one image per subject. All subjects and skeletons are framed together, so the
+    crop stays fixed throughout the batch.
     """
 
     CATEGORY = "image/transform"
@@ -40,7 +226,7 @@ class AlignSubjectPoseNode:
                     {"default": 1504, "min": 1, "max": MAX_RESOLUTION, "step": 1, "tooltip": generation_size},
                 ),
                 "upscale_method": (
-                    ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"],
+                    list(INTERPOLATION),
                     {"default": "bilinear"},
                 ),
                 "keep_proportion": (
@@ -72,156 +258,6 @@ class AlignSubjectPoseNode:
             }
         }
 
-    @staticmethod
-    def _foreground_mask(image: np.ndarray) -> np.ndarray:
-        border = np.concatenate(
-            [image[0], image[-1], image[:, 0], image[:, -1]], axis=0
-        ).astype(np.float32)
-        background = np.median(border, axis=0)
-        distance = np.linalg.norm(image.astype(np.float32) - background, axis=2)
-        mask = (distance > 18.0 / 255.0).astype(np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-        if count <= 1:
-            return mask.astype(bool)
-        component = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        return labels == component
-
-    @classmethod
-    def _is_skeleton(cls, pose: np.ndarray) -> bool:
-        """Skeleton renders have a near-black background; anything else is a character frame."""
-        return float(cls._edge_color(pose)[:3] @ np.array([0.299, 0.587, 0.114])) <= 20 / 255
-
-    @classmethod
-    def _pose_mask(cls, image: np.ndarray) -> np.ndarray:
-        if not cls._is_skeleton(image):
-            return cls._foreground_mask(image)
-        gray = cv2.cvtColor((image * 255.0).clip(0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        return gray > 20
-
-    @staticmethod
-    def _bbox(mask: np.ndarray) -> tuple[int, int, int, int]:
-        ys, xs = np.where(mask)
-        if len(xs) == 0:
-            raise ValueError("Could not find foreground content in the input image")
-        return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
-
-    @staticmethod
-    def _pose_face_anchor(image: np.ndarray) -> tuple[float, float]:
-        mask = AlignSubjectPoseNode._pose_mask(image).astype(np.uint8)
-        count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        if count == 1:
-            raise ValueError("Could not find foreground content in the pose image")
-
-        areas = stats[:, cv2.CC_STAT_AREA]
-        body = 1 + int(np.argmax(areas[1:]))
-        body_top = stats[body, cv2.CC_STAT_TOP]
-        # Search above the body regardless of canvas padding. Measure small
-        # components relative to the body so resized landmark specks do not win.
-        minimum_area = max(4, areas[body] * 0.005)
-        head_candidates = [
-            index for index in range(1, count)
-            if stats[index, cv2.CC_STAT_TOP] < body_top and areas[index] >= minimum_area
-        ]
-        if head_candidates:
-            head = max(head_candidates, key=lambda index: areas[index])
-            return float(centroids[head, 0]), float(centroids[head, 1])
-
-        # Some renderers join the head to the skeleton. Use its top section.
-        head_height = max(1, round(stats[body, cv2.CC_STAT_HEIGHT] * 0.04))
-        ys, xs = np.where(labels[body_top : body_top + head_height] == body)
-        return float(xs.mean()), float(body_top + ys.mean())
-
-    @staticmethod
-    def _edge_color(image: np.ndarray) -> np.ndarray:
-        border = np.concatenate(
-            [image[0], image[-1], image[:, 0], image[:, -1]], axis=0
-        )
-        return np.median(border, axis=0).astype(np.float32)
-
-    @staticmethod
-    def _outline_head(mask: np.ndarray, box) -> tuple[float, float]:
-        """Head position from the outline alone, whichever way the character faces."""
-        _, y0, _, y1 = box
-        _, xs = np.where(mask[y0 : y0 + max(1, round((y1 - y0 + 1) * 0.18))])
-        return float(xs.mean()), y0 + (y1 - y0) * 0.18
-
-    @classmethod
-    def _character_anchors(cls, image: np.ndarray, detector):
-        """Outline head, visible box, body joints and foreground mask of a character."""
-        mask = cls._foreground_mask(image)
-        box = cls._bbox(mask)
-        body = character_body(detector, image, box) if detector else Body()
-        return cls._outline_head(mask, box), box, body, mask
-
-    @classmethod
-    def _skeleton_anchors(cls, pose: np.ndarray):
-        head = cls._pose_face_anchor(pose)
-        body = skeleton_body(pose)
-        body.head = head
-        return head, cls._bbox(cls._pose_mask(pose)), body
-
-    @staticmethod
-    def _transform(subject_anchors, pose_anchors) -> tuple[float, float, float]:
-        """Match bone lengths and head position; fall back to the head-to-bottom span."""
-        s_head, s_box, s_body = subject_anchors[:3]
-        p_head, p_box, p_body = pose_anchors[:3]
-        scale = scale_between(s_body, p_body)
-        if scale is None:
-            if s_box[3] <= s_head[1] or p_box[3] <= p_head[1]:
-                raise ValueError("Align Subject & Pose needs visible body content below each face")
-            scale = (p_box[3] - p_head[1]) / (s_box[3] - s_head[1])
-        if s_body.head and p_body.head:
-            s_head, p_head = s_body.head, p_body.head
-        return scale, p_head[0] - scale * s_head[0], p_head[1] - scale * s_head[1]
-
-    @staticmethod
-    def _wan_dimensions(width, height):
-        # WanVideoImageResizeToClosest with the supplied generation aspect.
-        # VAE stride 8 and patch size 2 give a 16-pixel output grid.
-        area = width * height
-        aspect = height / width
-        w = int(np.sqrt(area / aspect) // 16) * 16
-        h = int(np.sqrt(area * aspect) // 16) * 16
-        return max(16, w), max(16, h)
-
-    @staticmethod
-    def _canvas_transform(width, height, pose_anchors, subject_anchors, transforms, pad_factor):
-        # Convert inclusive pixel-center boxes to outer edges before fitting.
-        boxes = [np.asarray(p[1]).reshape(2, 2) + [[-0.5], [0.5]]
-                 for p in pose_anchors if p is not None]
-        for i, (scale, dx, dy) in transforms.items():
-            box = np.asarray(subject_anchors[i][1]).reshape(2, 2) + [[-0.5], [0.5]]
-            boxes.append(box * scale + [dx, dy])
-
-        lo = np.min([box[0] for box in boxes], axis=0)
-        hi = np.max([box[1] for box in boxes], axis=0)
-        span = hi - lo
-        total_padding = pad_factor * min(span)
-        fit = min(width / (span[0] + total_padding), height / (span[1] + total_padding))
-        center = (lo + hi) / 2
-        dx, dy = (np.array([width, height]) - 1) / 2 - fit * center
-        return fit, dx, dy
-
-    @staticmethod
-    def _warp(subject, subject_mask, transform, width, height, interpolation):
-        """Subject placed on a width x height canvas of its edge color."""
-        scale, offset_x, offset_y = transform
-        matrix = np.array([[scale, 0.0, offset_x], [0.0, scale, offset_y]], dtype=np.float32)
-        edge_color = AlignSubjectPoseNode._edge_color(subject)
-        warped = cv2.warpAffine(
-            subject, matrix, (width, height), flags=interpolation,
-            borderMode=cv2.BORDER_CONSTANT, borderValue=tuple(float(x) for x in edge_color),
-        )
-        warped_mask = cv2.warpAffine(
-            subject_mask.astype(np.float32), matrix, (width, height), flags=interpolation,
-            borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
-        )
-        alpha = np.clip(warped_mask[..., None], 0.0, 1.0)
-        aligned = np.broadcast_to(edge_color, warped.shape) * (1.0 - alpha) + warped * alpha
-        return aligned.clip(0.0, 1.0).astype(np.float32)
-
     def align_subject_pose(
         self,
         subject_imgs: torch.Tensor,
@@ -235,65 +271,43 @@ class AlignSubjectPoseNode:
         format: str,
         pad_factor: float,
     ):
-        if keep_proportion != "pad_edge_pixel":
-            raise ValueError("Align Subject & Pose currently requires pad_edge_pixel")
+        source_size = (pose_imgs.shape[2], pose_imgs.shape[1])
+        size = _wan_size(width, height) if format == "wan" else source_size
+        interpolation = INTERPOLATION[upscale_method]
+        subject_images = subject_imgs.detach().float().cpu().numpy()
+        pose_images = pose_imgs.detach().float().cpu().numpy()
 
-        pose_h, pose_w = pose_imgs.shape[1:3]
-        width, height = self._wan_dimensions(width, height) if format == "wan" else (pose_w, pose_h)
-
-        subjects = list(subject_imgs.detach().float().cpu().numpy())
-        poses = list(pose_imgs.detach().float().cpu().numpy())
-        batch_size = max(len(subjects), len(poses))
-
-        blank = [not self._pose_mask(pose).any() for pose in poses]
-        if all(blank):
-            raise ValueError("Align Subject & Pose: every pose frame is blank (no skeleton or character found)")
         detector = load_detector()
-        pose_anchors = [
-            None if empty
-            else self._skeleton_anchors(pose) if self._is_skeleton(pose)
-            else self._character_anchors(pose, detector)
-            for pose, empty in zip(poses, blank)
-        ]
-        subject_anchors = [self._character_anchors(subject, detector) for subject in subjects]
-        pairs = [(i % len(subjects), i % len(poses)) for i in range(batch_size)]
+        poses = [_measure_pose(image, detector) for image in pose_images]
+        if not any(poses):
+            raise ValueError(
+                "Align Subject & Pose: every pose frame is blank (no skeleton or character found)"
+            )
+        subjects = [_measure_character(image, detector) for image in subject_images]
+        matches = _match_batch(subjects, poses)
+        fit, dx, dy = _fit_canvas(subjects, matches, poses, size, pad_factor)
 
-        transforms = {}
-        for s_index in sorted({s for s, _ in pairs}):
-            candidates = [
-                self._transform(subject_anchors[s_index], pose_anchors[p])
-                for s, p in pairs if s == s_index and pose_anchors[p] is not None
-            ] or [  # this subject only meets blank frames: use every skeleton frame
-                self._transform(subject_anchors[s_index], a) for a in pose_anchors if a is not None
-            ]
-            transforms[s_index] = tuple(np.median(np.array(candidates), axis=0))
-
-        interpolation = {
-            "nearest-exact": cv2.INTER_NEAREST,
-            "bilinear": cv2.INTER_LINEAR,
-            "bicubic": cv2.INTER_CUBIC,
-            "area": cv2.INTER_AREA,
-            "lanczos": cv2.INTER_LANCZOS4,
-        }[upscale_method]
-        fit, dx, dy = self._canvas_transform(
-            width, height, pose_anchors, subject_anchors, transforms, pad_factor
-        )
         aligned = []
-        for i, subject in enumerate(subjects):
-            scale, tx, ty = transforms[i]
-            transform = (fit * scale, fit * tx + dx, fit * ty + dy)
-            aligned.append(self._warp(subject, subject_anchors[i][3], transform, width, height, interpolation))
+        for image, subject, (scale, x, y) in zip(subject_images, subjects, matches, strict=True):
+            transform = (fit * scale, fit * x + dx, fit * y + dy)
+            background = _edge_color(image)
+            placed = _place(image, transform, size, interpolation, background)
+            # Fill everything around the subject, not only what lies outside its image.
+            mask = subject.mask.astype(np.float32)
+            alpha = _place(mask, transform, size, interpolation, np.zeros(1)).clip(0.0, 1.0)
+            alpha = alpha[..., None]
+            aligned.append((background * (1.0 - alpha) + placed * alpha).clip(0.0, 1.0))
 
-        if (width, height) == (pose_w, pose_h) and (fit, dx, dy) == (1, 0, 0):
-            pose_output = pose_imgs
+        if size == source_size and (fit, dx, dy) == (1, 0, 0):
+            framed_poses = pose_imgs
         else:
-            matrix = np.array([[fit, 0, dx], [0, fit, dy]], dtype=np.float64)
-            pose_output = torch.empty((len(poses), height, width, pose_imgs.shape[-1]), dtype=torch.float32)
-            for i, pose in enumerate(poses):
-                frame = cv2.warpAffine(
-                    pose, matrix, (width, height), flags=interpolation,
-                    borderMode=cv2.BORDER_CONSTANT, borderValue=tuple(map(float, self._edge_color(pose))),
-                )
-                pose_output[i] = torch.from_numpy(frame.clip(0, 1))
-        scale = fit * float(np.mean([transform[0] for transform in transforms.values()]))
-        return torch.from_numpy(np.stack(aligned)), pose_output, scale, width, height
+            framed_poses = torch.from_numpy(
+                np.stack(
+                    [
+                        _place(image, (fit, dx, dy), size, interpolation, _edge_color(image))
+                        for image in pose_images
+                    ]
+                ).clip(0.0, 1.0)
+            )
+        scale = fit * float(np.mean([match[0] for match in matches]))
+        return torch.from_numpy(np.stack(aligned)), framed_poses, scale, *size
