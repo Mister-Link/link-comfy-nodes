@@ -17,6 +17,7 @@ const MODEL_WIDGETS = {
     "gsample",
   ],
   "CAR-T2M": ["car_path_shape", "car_path_length", "path_amplitude", "temperature"],
+  MotionStreamer: ["duration", "cond_scale", "temperature", "negative_text"],
 };
 
 /** Add the 3D preview and return a function that plays a motion in it. */

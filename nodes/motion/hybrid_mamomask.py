@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from torch.distributions.categorical import Categorical
 
-from .motion import MODELS_DIR, Motion
+from .motion import MODELS_DIR, SMPL_PARENTS, Motion
 
 SPACE_REPO = "Chetanaa/T2M"
 SPACE_REVISION = "5e6d280cddedc63f7693939aecf2ebe51bf66d5f"
@@ -48,8 +48,6 @@ FRAMES_PER_TOKEN = 4
 MAX_FRAMES = 196
 CLIP_VERSION = "ViT-B/32"
 CLIP_DIM = 512
-# Parent of each of the 22 SMPL body joints
-PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 
 
 @dataclass
@@ -227,7 +225,9 @@ def generate_motion(
             features = (features * models.std + models.mean).astype(np.float32)
             features = features[: int(token_count) * FRAMES_PER_TOKEN]
             motion_process = importlib.import_module("utils.motion_process")
-            positions = motion_process.recover_from_ric(torch.from_numpy(features), len(PARENTS))
+            positions = motion_process.recover_from_ric(
+                torch.from_numpy(features), len(SMPL_PARENTS)
+            )
     finally:
         models.to("cpu")
-    return Motion(text=text, fps=FPS, positions=positions.numpy(), parents=PARENTS)
+    return Motion(text=text, fps=FPS, positions=positions.numpy(), parents=SMPL_PARENTS)

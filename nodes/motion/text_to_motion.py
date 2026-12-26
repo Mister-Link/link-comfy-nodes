@@ -25,21 +25,20 @@ from . import hybrid_mamomask, kimodo
 from .motion import MODELS_DIR, Motion
 
 # Models and the name of the animation in their FBX files. NLF Studio recognizes Kimodo and
-# CAR-T2M files by it, so don't change those.
+# CAR-T2M files by it, so don't change those. It knows HybridMaMoMask files by their metadata.
 FBX_STACK_NAMES = {
     "Kimodo": "Kimodo_Motion",
     "HybridMaMoMask": "MotionStreamer",
     "CAR-T2M": "CAR-T2M_Motion",
+    "MotionStreamer": "MotionStreamer",
 }
 FBX_EXPORTER = Path(__file__).with_name("fbx_export.py")
 
-# The rigged character that Kimodo and CAR-T2M motions are exported on
+# The rigged character that motions are exported on, except those of HybridMaMoMask
 TEMPLATE_REPO = "tencent/HY-Motion-1.0"
 TEMPLATE_REVISION = "620dd559f8d964aac2f82f1204fe6a35ad8ad14d"
 TEMPLATE_FILE = "assets/wooden_models/boy_Rigging_smplx_tex.fbx"
 TEMPLATE_DIR = MODELS_DIR / "text_to_motion"
-# For each joint of the character, the matching one of Kimodo's and CAR-T2M's 30 joints
-TEMPLATE_JOINTS = [0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29, 4, 10, 16, 6, 11, 17, 12, 18, 13, 19]
 
 RESULT_LIFETIME = 60 * 60  # seconds during which a result can be saved as FBX
 
@@ -85,7 +84,7 @@ def _export_fbx(result: _Result) -> bytes:
     arrays = {"fps": motion.fps, "positions": motion.positions, "parents": motion.parents}
     template = []
     if motion.rotations is not None:
-        arrays["rotations"] = motion.rotations[:, TEMPLATE_JOINTS]
+        arrays["rotations"] = motion.rotations
         arrays["root_positions"] = motion.root_positions
         template = [str(_ensure_template())]
 
@@ -150,7 +149,7 @@ def _preview(motion: Motion) -> str:
 
 
 class TextToMotionT2M:
-    """Generate a motion from text with one of three models, preview it and save it as FBX."""
+    """Generate a motion from text with one of four models, preview it and save it as FBX."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -162,14 +161,14 @@ class TextToMotionT2M:
                 "filename_prefix": ("STRING", {"default": "motion"}),
             },
             "optional": {
-                # Kimodo
+                # Kimodo and MotionStreamer
                 "duration": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 10.0, "step": 0.5}),
                 "path_shape": (kimodo.PATH_SHAPES, {"default": "none",
                                 "tooltip": "Optional root path on the ground. none = model decides."}),
                 "path_length": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 20.0, "step": 0.1}),
                 "text_guidance": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 6.0, "step": 0.1}),
 
-                # HybridMaMoMask
+                # HybridMaMoMask. MotionStreamer has cond_scale and temperature too.
                 "duration_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 9.8, "step": 0.2,
                                                    "tooltip": "0 uses HybridMaMoMask's length estimator."}),
                 "timesteps": ("INT", {"default": 18, "min": 1, "max": 64}),
@@ -184,6 +183,10 @@ class TextToMotionT2M:
                                     {"default": "straight"}),
                 "car_path_length": ("FLOAT", {"default": 6.0, "min": 1.0, "max": 12.0, "step": 0.5}),
                 "path_amplitude": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 4.0, "step": 0.25}),
+
+                # MotionStreamer
+                "negative_text": ("STRING", {"default": "",
+                                   "tooltip": "What the motion should not look like. Optional."}),
             },
         }
 
@@ -212,6 +215,7 @@ class TextToMotionT2M:
         car_path_shape="straight",
         car_path_length=6.0,
         path_amplitude=1.5,
+        negative_text="",
     ):
         if model_type == "Kimodo":
             _ensure_template()  # now, so that Save FBX doesn't have to wait for it
@@ -236,6 +240,13 @@ class TextToMotionT2M:
             _ensure_template()
             motion = car_t2m.generate_motion(
                 text, seed, car_path_shape, car_path_length, path_amplitude, temperature
+            )
+        elif model_type == "MotionStreamer":
+            from . import motionstreamer  # imports transformers, so only when needed
+
+            _ensure_template()
+            motion = motionstreamer.generate_motion(
+                text, negative_text, seed, duration, cond_scale, temperature
             )
         else:
             raise ValueError(f"Unknown Text to Motion model type: {model_type}")

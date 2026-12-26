@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .motion import MODELS_DIR, Motion, waypoints
+from .motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints
 
 CHECKPOINT_REPO = "nvidia/Kimodo-SOMA-RP-v1.2"
 # An ungated copy of Meta's Llama 3, so no Hugging Face login is needed
@@ -162,7 +162,7 @@ def generate_motion(
                 fps=reply["fps"],
                 positions=arrays["positions"],
                 parents=arrays["parents"].tolist(),
-                rotations=arrays["rotations"],
+                rotations=arrays["rotations"][:, SMPL_FROM_SOMA],
                 root_positions=arrays["root_positions"],
             )
     frames, seconds = len(motion.positions), time.time() - started

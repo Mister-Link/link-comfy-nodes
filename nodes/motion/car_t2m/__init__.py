@@ -13,7 +13,7 @@ import comfy.model_management as model_management
 import numpy as np
 import torch
 
-from ..motion import MODELS_DIR, Motion, waypoints
+from ..motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints
 from . import joints, motion
 
 WEIGHTS_REPO = "mpilligua/CAR-T2M-constraints"
@@ -102,6 +102,8 @@ def generate_motion(
         fps=FPS,
         positions=positions,
         parents=parents.tolist(),
-        rotations=np.einsum("tij,tqjk->tqik", to_world, pose["global_rot_mats"]),
+        rotations=np.einsum(
+            "tij,tqjk->tqik", to_world, pose["global_rot_mats"][:, SMPL_FROM_SOMA]
+        ),
         root_positions=pose["root_positions"],
     )
