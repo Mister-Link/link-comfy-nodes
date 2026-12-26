@@ -18,7 +18,7 @@
 </style>
 </head>
 <body>
-<canvas id="canvas"></canvas>
+<canvas id="canvas" width="0" height="0"></canvas>
 <div id="text"></div>
 <div id="controls">
   <button id="play">▶ Play</button>
@@ -309,8 +309,13 @@ window.addEventListener("message", ({ origin, data }) => {
 });
 
 new ResizeObserver(() => {
+  // While ComfyUI hides the preview it has no size. Keep the last one, so the view stays.
+  if (!canvas.clientWidth || !canvas.clientHeight) return;
+  const isFirstSize = canvas.width === 0;
   canvas.width = canvas.clientWidth;
   canvas.height = canvas.clientHeight;
+  // A motion that arrived before could not be fitted into the canvas yet.
+  if (isFirstSize && motion) frameCharacter();
   render();
 }).observe(canvas);
 </script>
