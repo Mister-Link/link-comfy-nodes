@@ -5,6 +5,7 @@ from .color import (
     ColorParserNode,
     MatchColorsToReferenceNode,
 )
+from .corridorkey import CorridorKeyKeyer, CorridorKeyModelLoader
 from .image import (
     AlignFramesToRootNode,
     AlignSubjectPoseNode,
@@ -44,6 +45,8 @@ __all__ = [
     "AutoCropperNode",
     "BatchImageSave",
     "ColorParserNode",
+    "CorridorKeyKeyer",
+    "CorridorKeyModelLoader",
     "DropdownSelectNode",
     "KSamplerAdvancedDual",
     "LoadFolderAnchorNode",
