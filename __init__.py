@@ -31,6 +31,7 @@ from .nodes import (
     TextToMotionT2M,
     UnshiftPoseFramesNode,
     UpscalerTensorrtVramSafe,
+    WANColorAnchor,
     WANConnectFrames,
     WANFrameCalculatorNode,
     WANLoopBridge,
@@ -69,6 +70,7 @@ NODE_CLASS_MAPPINGS = {
     "Unshift Pose Frames": UnshiftPoseFramesNode,
     "Upscale (TensorRT)": UpscalerTensorrtVramSafe,
     "WAN Connect Frames": WANConnectFrames,
+    "WAN Color Anchor": WANColorAnchor,
     "WAN Loop Bridge": WANLoopBridge,
     "WAN Unloop Bridge": WANUnloopBridge,
     "WAN Unconnect Frames": WANUnconnectFrames,
@@ -104,6 +106,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "CKL_Keyer": "CorridorKey (Luminia) Keyer",
     "Unshift Pose Frames": "Unshift Pose Frames",
     "Upscale (TensorRT)": "Upscale (TensorRT)",
+    "WAN Color Anchor": "WAN Color Anchor",
     "WAN Connect Frames": "WAN Connect Frames",
     "WAN Unconnect Frames": "WAN Unconnect Frames",
 }

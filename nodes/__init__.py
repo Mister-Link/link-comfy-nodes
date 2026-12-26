@@ -30,6 +30,7 @@ from .video import ReplaceAlpha
 from .wan import (
     ShiftPoseFramesNode,
     UnshiftPoseFramesNode,
+    WANColorAnchor,
     WANConnectFrames,
     WANFrameCalculatorNode,
     WANLoopBridge,
@@ -66,6 +67,7 @@ __all__ = [
     "TextToMotionT2M",
     "UnshiftPoseFramesNode",
     "UpscalerTensorrtVramSafe",
+    "WANColorAnchor",
     "WANConnectFrames",
     "WANFrameCalculatorNode",
     "WANLoopBridge",
