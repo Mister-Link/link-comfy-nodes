@@ -59,17 +59,22 @@ class WANLoopBridge:
     """Replace a circular seam with an explicit generated frame window."""
 
     CATEGORY = "conditioning/video_models"
-    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "IMAGE")
+    # Saved workflows refer to outputs by position, so don't remove or reorder these.
+    RETURN_TYPES = ("IMAGE", "MASK", "INT", "STRING", "INT", "IMAGE")
     RETURN_NAMES = (
         "frames",
         "mask",
+        "frame_count",
         "metadata",
+        "context_frames",
         "raw_frames",
     )
     OUTPUT_TOOLTIPS = (
         "Context before the seam, masked replacement frames, and context after the seam.",
         "White only for frames that will be inserted into the final animation; context frames are black.",
+        "Number of frames in the final animation, after WAN Unloop Bridge.",
         "Metadata for WAN Unloop Bridge to remove the seam window and insert only generated frames.",
+        "Number of frames in the frames output. Use it as the length of WanVaceToVideo.",
         "Untouched original animation batch for WAN Unloop Bridge.",
     )
     FUNCTION = "create"
@@ -189,7 +194,8 @@ class WANLoopBridge:
             generated_segment_offset=before,
             insert_frames=insert_frames,
         )
-        return (segment, mask, metadata, frames)
+        frame_count = keep_end - keep_begin + insert_frames
+        return (segment, mask, frame_count, metadata, len(segment), frames)
 
 
 class WANUnloopBridge:
