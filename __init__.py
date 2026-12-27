@@ -32,6 +32,7 @@ from .nodes import (
     UnshiftPoseFramesNode,
     UpscalerTensorrtVramSafe,
     WANColorAnchor,
+    WANInpaintAnchor,
     WANConnectFrames,
     WANFrameCalculatorNode,
     WANLoopBridge,
@@ -71,6 +72,7 @@ NODE_CLASS_MAPPINGS = {
     "Upscale (TensorRT)": UpscalerTensorrtVramSafe,
     "WAN Connect Frames": WANConnectFrames,
     "WAN Color Anchor": WANColorAnchor,
+    "WAN Inpaint Anchor": WANInpaintAnchor,
     "WAN Loop Bridge": WANLoopBridge,
     "WAN Unloop Bridge": WANUnloopBridge,
     "WAN Unconnect Frames": WANUnconnectFrames,
@@ -107,6 +109,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Unshift Pose Frames": "Unshift Pose Frames",
     "Upscale (TensorRT)": "Upscale (TensorRT)",
     "WAN Color Anchor": "WAN Color Anchor",
+    "WAN Inpaint Anchor": "WAN Inpaint Anchor",
     "WAN Connect Frames": "WAN Connect Frames",
     "WAN Unconnect Frames": "WAN Unconnect Frames",
 }
