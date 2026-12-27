@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 from .block_reduction import reduce_to_blocks
@@ -14,6 +16,11 @@ from .helpers import (
     resolve_target_size,
     srgb_to_oklab,
 )
+
+
+# Solid colors gives every art pixel this many source pixels, whatever the source's size.
+# kernel_size counts in them, so the same setting looks the same for every clip.
+SOLID_PIXEL_SIZE = 12
 
 
 def _frame_order(count: int, loop: bool) -> Iterator[int]:
@@ -38,14 +45,16 @@ def _reduce_frames(
     alpha_threshold: float,
     stability: float,
     loop: bool,
+    prepare: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reduce (N, H, W, C) images to 8-bit block colors and block alphas."""
     count = len(images)
     colors, alphas = [None] * count, [None] * count
     previous = None
     for index in _frame_order(count, loop):
-        rgb = images[index, ..., :3].permute(2, 0, 1) * 255.0
-        alpha = images[index, ..., 3] if images.shape[-1] == 4 else torch.ones_like(rgb[0])
+        image = prepare(images[index]) if prepare else images[index]
+        rgb = image[..., :3].permute(2, 0, 1) * 255.0
+        alpha = image[..., 3] if image.shape[-1] == 4 else torch.ones_like(rgb[0])
         color, block_alpha, state = reduce_to_blocks(
             rgb, alpha, pixel_size, kernel_size, alpha_threshold, stability, previous
         )
@@ -53,6 +62,24 @@ def _reduce_frames(
         if stability > 0:
             previous = state
     return np.stack(colors), np.stack(alphas)
+
+
+def _fit_to_blocks(image: torch.Tensor, columns: int, rows: int) -> torch.Tensor:
+    """Resize an (H, W, C) image so that every block is SOLID_PIXEL_SIZE wide.
+
+    Blocks are read around their top left pixel, so the image is moved by half a block to
+    read them around their middle.
+    """
+    alpha = image[..., 3:] if image.shape[-1] == 4 else torch.ones_like(image[..., :1])
+    # Without this, whatever color lies under transparent pixels would bleed into the edges.
+    weighted = torch.cat([image[..., :3] * alpha, alpha], dim=-1).permute(2, 0, 1)[None]
+    size = (rows * SOLID_PIXEL_SIZE, columns * SOLID_PIXEL_SIZE)
+    weighted = F.interpolate(weighted, size, mode="bicubic", antialias=True)[0].permute(1, 2, 0)
+    alpha = weighted[..., 3:].clamp(0.0, 1.0)
+    color = (weighted[..., :3] / alpha.clamp(min=1e-4)).clamp(0.0, 1.0)
+    half = SOLID_PIXEL_SIZE // 2
+    moved = torch.cat([color, alpha], dim=-1)[half:, half:].permute(2, 0, 1)[None]
+    return F.pad(moved, (0, half, 0, half), mode="replicate")[0].permute(1, 2, 0)
 
 
 def _shrink(
@@ -236,10 +263,15 @@ class PixelArtStudioNode:
                     {"default": 0, "min": 0, "max": 8192, "step": 1},
                 ),
                 "sampling": (
-                    ["Blended", "Raw pixel"],
+                    ["Blended", "Raw pixel", "Solid colors"],
                     {
                         "default": "Blended",
                         "tooltip": (
+                            "Solid colors gives every pixel the main color of the area around "
+                            "it: solid patches, few dark outlines, the same look for small and "
+                            "large clips. kernel_size sets that area, where 12 is one pixel: 8 "
+                            "keeps some outlines, 12 and up is more solid. pixel_size is only "
+                            "used without a width and height. "
                             "Raw pixel takes one source pixel per block and changes nothing "
                             "about it, exactly like Raw Pixel on coding.tools. With a width or "
                             "height, that is the number of blocks and pixel_size is not used. "
@@ -276,8 +308,16 @@ class PixelArtStudioNode:
         hard_edges = edge_style == "hard"
         loop = loop and stability > 0
 
+        prepare = None
+        if sampling == "Solid colors":
+            if width > 0 or height > 0:
+                columns, rows = resolve_target_size((images.shape[2], images.shape[1]), width, height)
+            else:
+                columns, rows = (-(-images.shape[axis] // pixel_size) for axis in (2, 1))
+            pixel_size = SOLID_PIXEL_SIZE
+            prepare = partial(_fit_to_blocks, columns=columns, rows=rows)
         colors, alphas = _reduce_frames(
-            images, pixel_size, kernel_size, alpha_threshold, stability, loop
+            images, pixel_size, kernel_size, alpha_threshold, stability, loop, prepare
         )
 
         # If the output is smaller than the block grid, shrink before choosing the palette.
