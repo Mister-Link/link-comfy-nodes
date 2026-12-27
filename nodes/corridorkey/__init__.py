@@ -49,6 +49,21 @@ def _despeckle(alpha: np.ndarray, min_area: int) -> np.ndarray:
     return alpha * cv2.GaussianBlur(near, (11, 11), 0)
 
 
+def _keep_source(source: np.ndarray, color: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Use the source's own pixels where the subject is solid, all of them RGB from 0 to 255.
+
+    Only the edges mix with the screen, so only they need the model's colors. Those are shifted
+    by how much the model's colors are off nearby, or else the edges would look like an outline.
+    """
+    scale = max(alpha.shape) / 1152
+    depth = cv2.distanceTransform((alpha > 0.95).astype(np.uint8), cv2.DIST_L2, 5) / scale
+    solid = ((depth - 2) / 4).clip(0, 1)[..., None]
+    error = source - color
+    nearby = cv2.GaussianBlur(error * solid, (0, 0), 6 * scale)
+    nearby /= cv2.GaussianBlur(solid, (0, 0), 6 * scale)[..., None] + 0.02
+    return color + solid * error + (1 - solid) * nearby
+
+
 def _to_linear(color: torch.Tensor) -> torch.Tensor:
     return torch.where(color <= 0.04045, color / 12.92, ((color + 0.055) / 1.055) ** 2.4)
 
@@ -146,6 +161,15 @@ class CorridorKeyKeyer:
                                "model's resolution.",
                 }),
             },
+            "optional": {
+                "keep_source": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Use the original pixels wherever the subject is solid, and the "
+                               "model's colors only along the edges. Keeps all detail, and the "
+                               "colors of subjects close to the screen's. Meant for drawn or "
+                               "generated frames. Filmed ones have the screen's glow inside too.",
+                }),
+            },
         }
 
     def key(
@@ -157,6 +181,7 @@ class CorridorKeyKeyer:
         despill_strength: int,
         auto_despeckle: bool,
         despeckle_size: int,
+        keep_source: bool = False,
     ):
         check_option(screen_color, "screen_color", SCREENS)
         check_option(mask_mode, "mask_mode", MASK_MODES)
@@ -192,11 +217,15 @@ class CorridorKeyKeyer:
             alpha, color = network(pixels.to(weight), guide.to(weight))
             color = _despill(color.float(), despill_strength / 10, SCREENS[screen_color][0])
             results = torch.cat([color, alpha], dim=1).movedim(1, -1).cpu().numpy()
-            for cutout, result in zip(cutouts[part], results):
+            for cutout, result, frame in zip(cutouts[part], results, frames[part].numpy()):
                 if auto_despeckle:
                     result[..., 3] = _despeckle(result[..., 3], despeckle_size)
-                result = (result.clip(0, 1) * 255).astype(np.uint8)
+                result = (result.clip(0, 1) * 255).round().astype(np.uint8)
                 cutout[:] = cv2.resize(result, (width, height), interpolation=cv2.INTER_LANCZOS4)
+                if keep_source:
+                    color, alpha = cutout[..., :3].astype(np.float32), cutout[..., 3] / 255
+                    color = _keep_source(frame * 255, color, alpha)
+                    cutout[..., :3] = color.clip(0, 255).round()
                 progress.update(1)
 
         foreground, alpha = (torch.from_numpy(cutouts).float() / 255).split([3, 1], dim=-1)
