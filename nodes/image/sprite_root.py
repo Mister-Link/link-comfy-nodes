@@ -106,7 +106,6 @@ def place_by_root(
     root_alpha: np.ndarray,
     sprite_height: int,
     remove_jumps: bool,
-    size_adjustment: float = 1.0,
 ) -> Placement:
     """Lay an art pixel grid over the frames on which the root is sprite_height tall."""
     root_box = _box(root_alpha)
@@ -137,7 +136,7 @@ def place_by_root(
         if remove_jumps:
             lifts = _lifts(matches, boxes, scale, ground, root_box[3])
     lifts = np.round(lifts)
-    step = root_height * scale / sprite_height / size_adjustment
+    step = root_height * scale / sprite_height
 
     # It stands on the second to last row of a canvas that is exactly sprite_height tall.
     pivot = np.array((center_x, ground - (sprite_height / 2 - 1) * step))

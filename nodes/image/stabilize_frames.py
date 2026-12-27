@@ -188,11 +188,6 @@ class StabilizeFramesNode:
                                "the height out of the frames and records it as motionOffset. "
                                "Crouching stays. Leave off for a run, or it loses its bounce.",
                 }),
-                "size_adjustment": ("FLOAT", {
-                    "default": 1.0, "min": 0.5, "max": 2.0, "step": 0.01,
-                    "tooltip": "Only if this animation still looks too large or small in the game: "
-                               "1.03 makes it 3% larger, with its feet staying on the ground.",
-                }),
             },
         }
 
@@ -205,16 +200,13 @@ class StabilizeFramesNode:
         root_mask: torch.Tensor | None = None,
         sprite_height: int = 160,
         remove_jumps: bool = False,
-        size_adjustment: float = 1.0,
     ):
         frames = image.detach().cpu().numpy().astype(np.float32)
         masks = _match_masks(mask, frames)
         if root_frame is not None:
             root = root_frame[0].detach().cpu().numpy().astype(np.float32)
             root_alpha = _root_alpha(root, root_mask)
-            return self._stabilize_by_root(
-                frames, masks, root, root_alpha, sprite_height, remove_jumps, size_adjustment
-            )
+            return self._stabilize_by_root(frames, masks, root, root_alpha, sprite_height, remove_jumps)
         height, width = frames.shape[1:3]
         anchor_point = _parse_anchor(anchor, width, height)
 
@@ -302,12 +294,10 @@ class StabilizeFramesNode:
             output_height,
         )
 
-    def _stabilize_by_root(
-        self, frames, masks, root, root_alpha, sprite_height, remove_jumps, size_adjustment
-    ):
+    def _stabilize_by_root(self, frames, masks, root, root_alpha, sprite_height, remove_jumps):
         alphas = [without_specks(_find_subject(frame_mask).alpha) for frame_mask in masks]
         placement = place_by_root(
-            list(frames), alphas, root, root_alpha, sprite_height, remove_jumps, size_adjustment
+            list(frames), alphas, root, root_alpha, sprite_height, remove_jumps
         )
         output = np.stack([
             crop_to_canvas(np.dstack([frame[..., :3], alpha]), placement, index)
