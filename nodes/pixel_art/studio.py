@@ -26,6 +26,7 @@ SOLID_PIXEL_SIZE = 12
 # thick everywhere would take the eyes along, so it only happens this close to the edge.
 OUTLINE_SIZE = 8
 OUTLINE_REACH = 12
+OUTLINE_RIM = 6
 
 
 def _frame_order(count: int, loop: bool) -> Iterator[int]:
@@ -90,7 +91,9 @@ def _fit_to_blocks(image: torch.Tensor, columns: int, rows: int) -> torch.Tensor
 def _solid_blocks(image: torch.Tensor, columns: int, rows: int, line_size: int) -> torch.Tensor:
     fitted = _fit_to_blocks(image, columns, rows)
     if line_size > 1:
-        fitted = remove_outer_outline(fitted, max(line_size, OUTLINE_SIZE), OUTLINE_REACH)
+        fitted = remove_outer_outline(
+            fitted, max(line_size, OUTLINE_SIZE), OUTLINE_REACH, OUTLINE_RIM
+        )
     return remove_dark_lines(fitted, line_size)
 
 

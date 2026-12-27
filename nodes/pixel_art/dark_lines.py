@@ -49,13 +49,53 @@ def remove_dark_lines(image: torch.Tensor, thickness: int) -> torch.Tensor:
     return torch.cat([color + (closed - color) * amount, image[..., 3:]], dim=-1)
 
 
-def remove_outer_outline(image: torch.Tensor, thickness: int, reach: int) -> torch.Tensor:
-    """Remove an outline up to thickness wide, but only within reach pixels of transparency.
+def _near(mask: torch.Tensor, reach: int) -> torch.Tensor:
+    """Every pixel of an (H, W) mask that has a set pixel at most reach pixels away."""
+    return F.max_pool2d(mask.float()[None, None], 2 * reach + 1, 1, reach)[0, 0] > 0
 
-    An outline has color on its inner side only, so finding it takes twice the window.
+
+def _fill_with_typical_color(
+    image: torch.Tensor, fill: torch.Tensor, usable: torch.Tensor, reach: int
+) -> torch.Tensor:
+    """Give the fill pixels the color of medium lightness among the usable pixels around them.
+
+    It is always a color from the picture. An average would mix, say, hair and skin.
+    """
+    height, width = fill.shape
+    # Between equally light colors a GPU picks a different one each run, which shifts the whole
+    # palette. This makes them differ just enough to always pick the same one.
+    order = image[..., 0] * 0.001 + image[..., 1] * 0.002 + image[..., 2] * 0.003
+    light = (lightness(image[..., :3]) + order).masked_fill(~usable, float("nan"))
+    steps = torch.arange(-reach, reach + 1, device=image.device)
+    down, right = (step.flatten() for step in torch.meshgrid(steps, steps, indexing="ij"))
+    result = image.clone()
+    # In parts, because every pixel looks at its whole surroundings.
+    for rows, columns in zip(*(part.split(20000) for part in torch.nonzero(fill, as_tuple=True))):
+        y, x = rows[:, None] + down, columns[:, None] + right
+        in_image = (y >= 0) & (y < height) & (x >= 0) & (x < width)
+        y, x = y.clamp(0, height - 1), x.clamp(0, width - 1)
+        middle, where = light[y, x].masked_fill(~in_image, float("nan")).nanmedian(dim=1)
+        found, where = ~middle.isnan(), where[:, None]
+        colors = image[y.gather(1, where)[:, 0], x.gather(1, where)[:, 0], :3]
+        result[rows[found], columns[found], :3] = colors[found]
+    return result
+
+
+def remove_outer_outline(
+    image: torch.Tensor, thickness: int, reach: int, rim: int
+) -> torch.Tensor:
+    """Replace an outline up to thickness wide with the typical color next to it.
+
+    Only pixels within reach of transparency count as outline. Drawings often have a thin
+    line of reflected light just inside the outline, which would become a light edge once the
+    outline is gone, so the rim pixels nearest to transparency are replaced along with it.
     """
     if image.shape[-1] != 4:
         return image
-    outside = (image[..., 3] <= 0.5).to(image.dtype)[None, None]
-    near = F.max_pool2d(outside, 2 * reach + 1, 1, reach)[0, 0, ..., None] > 0
-    return torch.where(near, remove_dark_lines(image, 2 * thickness), image)
+    inside = image[..., 3] > 0.5
+    # An outline has color on its inner side only, so finding it takes twice the window.
+    without = remove_dark_lines(image, 2 * thickness)
+    changed = (without[..., :3] - image[..., :3]).abs().amax(-1) > 0.02
+    outline = inside & _near(~inside, reach) & changed
+    fill = outline | (inside & _near(~inside, rim) & _near(outline, rim))
+    return _fill_with_typical_color(image, fill, inside & ~fill, thickness)
