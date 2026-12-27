@@ -46,6 +46,7 @@ def _load_stabilization(text: str, frames: list[np.ndarray]) -> dict | None:
     pivot = stabilization["pivot"]
     return {
         "height": height,
+        "sized_by_root": stabilization.get("sizedByRoot", False),
         "pivot": {"x": round(pivot["x"] * scale_x), "y": round(pivot["y"] * scale_y)},
         "motion": [
             {
@@ -171,7 +172,10 @@ class SpritesheetBuilderNode:
             },
             "frames": records,
         }
-        if stabilization:
+        if stabilization and stabilization["sized_by_root"]:
+            # The frames already have their final size, so the game shows every pixel as it is.
+            metadata["calibration"] = {"offset_x": 0, "offset_y": 0, "scale_x": 1, "scale_y": 1}
+        elif stabilization:
             metadata["calibration"] = _calibration(
                 images, stabilization["height"], stabilization["pivot"]["y"]
             )

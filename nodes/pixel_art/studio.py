@@ -7,6 +7,7 @@ import torch
 from PIL import Image
 
 from .block_reduction import reduce_to_blocks
+from .point_sampling import repeat_pixels, sample_pixels
 from .helpers import (
     enlarge_pixel_art,
     pick_processing_device,
@@ -156,12 +157,13 @@ class PixelArtStudioNode:
                     },
                 ),
                 "num_colors": (
-                    ("256", "128", "64", "48"),
+                    ("256", "128", "64", "48", "All"),
                     {
                         "default": "256",
                         "tooltip": (
                             "Global palette size, fit once across all frames on the "
-                            "reduced blocks (no per-frame palette flicker)."
+                            "reduced blocks (no per-frame palette flicker). All = keep "
+                            "every color."
                         ),
                     },
                 ),
@@ -233,6 +235,18 @@ class PixelArtStudioNode:
                     "INT",
                     {"default": 0, "min": 0, "max": 8192, "step": 1},
                 ),
+                "sampling": (
+                    ["Blended", "Raw pixel"],
+                    {
+                        "default": "Blended",
+                        "tooltip": (
+                            "Raw pixel takes one source pixel per block and changes nothing "
+                            "about it, exactly like Raw Pixel on coding.tools. With a width or "
+                            "height, that is the number of blocks and pixel_size is not used. "
+                            "kernel_size, stability, loop and alpha_threshold are not used."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -248,9 +262,12 @@ class PixelArtStudioNode:
         loop: bool = True,
         width: int = 0,
         height: int = 0,
+        sampling: str = "Blended",
     ):
         if frames.ndim != 4:
             raise ValueError("Expected frames with shape (N, H, W, C)")
+        if sampling == "Raw pixel":
+            return (self._raw_pixels(frames, pixel_size, num_colors, edge_style, width, height),)
         images = frames.detach().to(device=pick_processing_device(frames), dtype=torch.float32)
         if images.max() > 2.0:
             images = images / 255.0
@@ -274,8 +291,9 @@ class PixelArtStudioNode:
 
         if hard_edges:
             alphas = _make_opaque_or_clear(alphas, stability, loop)
-        palette = _fit_palette(colors, alphas, int(num_colors))
-        colors = _apply_palette(colors, palette, stability, loop)
+        if num_colors != "All":
+            palette = _fit_palette(colors, alphas, int(num_colors))
+            colors = _apply_palette(colors, palette, stability, loop)
 
         output = np.stack([enlarge_pixel_art(color, target) for color in colors])
         output = output.astype(np.float32) / 255.0
@@ -287,3 +305,24 @@ class PixelArtStudioNode:
                 alpha = (alpha >= 0.5).astype(np.float32)
             output = np.concatenate([output, alpha[..., None]], axis=-1)
         return (torch.from_numpy(output),)
+
+    @staticmethod
+    def _raw_pixels(frames, pixel_size, num_colors, edge_style, width, height) -> torch.Tensor:
+        images = frames.detach().cpu().float().numpy()
+        if images.max() > 2.0:
+            images = images / 255.0
+        size = (images.shape[2], images.shape[1])
+        has_target = width > 0 or height > 0
+        target = resolve_target_size(size, width, height) if has_target else None
+        pixels = sample_pixels(images, pixel_size, target)
+
+        if edge_style == "hard" and pixels.shape[-1] == 4:
+            pixels[..., 3] = pixels[..., 3] >= 0.5
+        if num_colors != "All":
+            alphas = pixels[..., 3] if pixels.shape[-1] == 4 else np.ones(pixels.shape[:3])
+            colors = _to_u8(pixels[..., :3])
+            palette = _fit_palette(colors, alphas, int(num_colors))
+            pixels[..., :3] = _apply_palette(colors, palette, 0.0, False) / 255.0
+        if not has_target:
+            pixels = repeat_pixels(pixels, pixel_size, size)
+        return torch.from_numpy(pixels)

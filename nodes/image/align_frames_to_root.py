@@ -22,7 +22,7 @@ REFINEMENT_STEPS = ((0.01, 2.0), (0.003, 0.5), (0.001, 0.15), (0.0003, 0.05))
 MAX_ROUNDS_PER_STEP = 8
 
 
-def _subject_mask(frame: np.ndarray) -> np.ndarray:
+def subject_mask(frame: np.ndarray) -> np.ndarray:
     """Mark the largest connected region that isn't background."""
     subject = None
     if frame.shape[-1] > 3:
@@ -255,8 +255,8 @@ class AlignFramesToRootNode:
 
         root = root_batch[0].detach().cpu().numpy().astype(np.float32, copy=False)
         images = frames.detach().cpu().numpy().astype(np.float32, copy=False)
-        root_mask = _subject_mask(root)
-        masks = [_subject_mask(image) for image in images]
+        root_mask = subject_mask(root)
+        masks = [subject_mask(image) for image in images]
 
         # Measured on the first frame and applied to all, so the animation keeps its motion.
         proportional = scaling_mode == "Proportional"

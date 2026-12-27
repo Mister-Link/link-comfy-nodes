@@ -7,6 +7,9 @@ import cv2
 import numpy as np
 import torch
 
+from .align_frames_to_root import subject_mask
+from .sprite_root import crop_to_canvas, place_by_root, without_specks
+
 # Transparent border around the content. Lanczos resampling rings a few pixels beyond it.
 PADDING = 4
 
@@ -123,6 +126,16 @@ def _match_masks(mask: torch.Tensor, frames: np.ndarray) -> np.ndarray:
     return masks
 
 
+def _root_alpha(root: np.ndarray, root_mask: torch.Tensor | None) -> np.ndarray:
+    """Find the character in the root frame, by its mask if there is one, else by its background."""
+    if root_mask is not None:
+        mask = root_mask.detach().cpu().numpy().astype(np.float32).reshape(-1, *root_mask.shape[-2:])[0]
+        # Load Image gives an empty 64x64 mask for a picture without transparency.
+        if mask.shape == root.shape[:2] and mask.max() - mask.min() > 0.5:
+            return without_specks(_find_subject(mask).alpha)
+    return subject_mask(root).astype(np.float32)
+
+
 def _rounded_point(point: np.ndarray) -> dict[str, int]:
     return {"x": round(float(point[0])), "y": round(float(point[1]))}
 
@@ -134,11 +147,15 @@ class StabilizeFramesNode:
     measured and cancelled, and the result is centered. With an anchor, every frame
     stays exactly where it is, so the anchor lands on the same spot throughout.
     Both crop the empty space around the content.
+
+    With a root frame, neither applies. The frames keep their own pixels, and the canvas is
+    laid out so that the character has the root's size and stands where the root stands, in
+    every animation. Width and height are the canvas size in art pixels for Pixel Art Studio.
     """
 
     CATEGORY = "Image/Animation"
-    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
-    RETURN_NAMES = ("frames", "masks", "stabilization_metadata")
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "INT", "INT")
+    RETURN_NAMES = ("frames", "masks", "stabilization_metadata", "width", "height")
     FUNCTION = "stabilize"
 
     @classmethod
@@ -150,12 +167,44 @@ class StabilizeFramesNode:
             },
             "optional": {
                 "anchor": ("STRING", {"default": ""}),
+                "root_frame": ("IMAGE", {
+                    "tooltip": "One standing image of the character, the same one for all of its "
+                               "animations. Sets the size and position. Replaces the anchor.",
+                }),
+                "root_mask": ("MASK", {
+                    "tooltip": "Only needed if the root frame is transparent. A plain background "
+                               "is recognized without it.",
+                }),
+                "sprite_height": ("INT", {
+                    "default": 160, "min": 8, "max": 4096,
+                    "tooltip": "How tall the root frame's character is in the game, in pixels. "
+                               "Other poses come out as tall as they really are next to it.",
+                }),
+                "remove_jumps": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Turn on for a jump, where the game moves the character up. Takes "
+                               "the height out of the frames and records it as motionOffset. "
+                               "Crouching stays. Leave off for a run, or it loses its bounce.",
+                }),
             },
         }
 
-    def stabilize(self, image: torch.Tensor, mask: torch.Tensor, anchor: str = ""):
+    def stabilize(
+        self,
+        image: torch.Tensor,
+        mask: torch.Tensor,
+        anchor: str = "",
+        root_frame: torch.Tensor | None = None,
+        root_mask: torch.Tensor | None = None,
+        sprite_height: int = 160,
+        remove_jumps: bool = False,
+    ):
         frames = image.detach().cpu().numpy().astype(np.float32)
         masks = _match_masks(mask, frames)
+        if root_frame is not None:
+            root = root_frame[0].detach().cpu().numpy().astype(np.float32)
+            root_alpha = _root_alpha(root, root_mask)
+            return self._stabilize_by_root(frames, masks, root, root_alpha, sprite_height, remove_jumps)
         height, width = frames.shape[1:3]
         anchor_point = _parse_anchor(anchor, width, height)
 
@@ -239,4 +288,43 @@ class StabilizeFramesNode:
             torch.from_numpy(output).to(image),
             torch.from_numpy(output_masks).to(mask),
             json.dumps(metadata),
+            output_width,
+            output_height,
+        )
+
+    def _stabilize_by_root(self, frames, masks, root, root_alpha, sprite_height, remove_jumps):
+        alphas = [without_specks(_find_subject(frame_mask).alpha) for frame_mask in masks]
+        placement = place_by_root(
+            list(frames), alphas, root, root_alpha, sprite_height, remove_jumps
+        )
+        output = np.stack([
+            crop_to_canvas(np.dstack([frame[..., :3], alpha]), placement, index)
+            for index, (frame, alpha) in enumerate(zip(frames, alphas, strict=True))
+        ])
+        width, height = placement.size
+        size = {"w": width, "h": height}
+        pivot = {"x": placement.pivot[0], "y": placement.pivot[1]}
+        metadata = {
+            "format": "link-comfy-nodes/stabilization-v1",
+            "root": {"type": "physics_body_center", **pivot},
+            "rootMotion": False,
+            # Everything here is in art pixels already, at the size the game shows them.
+            "sizedByRoot": True,
+            "sourceSize": size,
+            "pivot": pivot,
+            "frames": [
+                {
+                    "index": index,
+                    "spriteSourceSize": {"x": 0, "y": 0, **size},
+                    "motionOffset": {"x": 0.0, "y": round(0.0 - float(lift), 3)},
+                }
+                for index, lift in enumerate(placement.lifts)
+            ],
+        }
+        return (
+            torch.from_numpy(output),
+            torch.from_numpy(output[..., 3].copy()),
+            json.dumps(metadata),
+            width,
+            height,
         )
