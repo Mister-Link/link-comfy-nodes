@@ -169,8 +169,9 @@ class StabilizeFramesNode:
                 "anchor": ("STRING", {"default": ""}),
                 "root_frame": ("IMAGE", {
                     "tooltip": "One clear image of the subject at rest, the same one for all of its "
-                               "animations. Curled up or mid-leap makes a poor root. Works for people, animals, plants, buildings and "
-                               "objects. Sets the size and position. Replaces the anchor.",
+                               "animations. Curled up or mid-leap makes a poor root. Works for "
+                               "people, animals, plants, buildings and objects. Sets the size and "
+                               "position. Replaces the anchor.",
                 }),
                 "root_mask": ("MASK", {
                     "tooltip": "Only needed if the root frame is transparent. A plain background "
