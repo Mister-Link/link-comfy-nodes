@@ -116,10 +116,7 @@ def detect(session, image: np.ndarray, box) -> tuple[np.ndarray, np.ndarray]:
 
 
 def character_body(session, image: np.ndarray, box) -> Body:
-    return measure_body(*detect(session, image, box))
-
-
-def measure_body(points: np.ndarray, scores: np.ndarray) -> Body:
+    points, scores = detect(session, image, box)
     seen = scores >= MIN_SCORE
     bones: dict[str, float] = {}
 

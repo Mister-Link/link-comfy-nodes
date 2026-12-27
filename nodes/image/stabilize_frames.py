@@ -127,7 +127,7 @@ def _match_masks(mask: torch.Tensor, frames: np.ndarray) -> np.ndarray:
 
 
 def _root_alpha(root: np.ndarray, root_mask: torch.Tensor | None) -> np.ndarray:
-    """Find the character in the root frame, by its mask if there is one, else by its background."""
+    """Find the subject in the root frame, by its mask if there is one, else by its background."""
     if root_mask is not None:
         mask = root_mask.detach().cpu().numpy().astype(np.float32).reshape(-1, *root_mask.shape[-2:])[0]
         # Load Image gives an empty 64x64 mask for a picture without transparency.
@@ -149,7 +149,7 @@ class StabilizeFramesNode:
     Both crop the empty space around the content.
 
     With a root frame, neither applies. The frames keep their own pixels, and the canvas is
-    laid out so that the character has the root's size and stands where the root stands, in
+    laid out so that the subject has the root's size and stands where the root stands, in
     every animation. Width and height are the canvas size in art pixels for Pixel Art Studio.
     """
 
@@ -168,8 +168,9 @@ class StabilizeFramesNode:
             "optional": {
                 "anchor": ("STRING", {"default": ""}),
                 "root_frame": ("IMAGE", {
-                    "tooltip": "One standing image of the character, the same one for all of its "
-                               "animations. Sets the size and position. Replaces the anchor.",
+                    "tooltip": "One clear image of the subject at rest, the same one for all of its "
+                               "animations. Curled up or mid-leap makes a poor root. Works for people, animals, plants, buildings and "
+                               "objects. Sets the size and position. Replaces the anchor.",
                 }),
                 "root_mask": ("MASK", {
                     "tooltip": "Only needed if the root frame is transparent. A plain background "
@@ -177,14 +178,19 @@ class StabilizeFramesNode:
                 }),
                 "sprite_height": ("INT", {
                     "default": 160, "min": 8, "max": 4096,
-                    "tooltip": "How tall the root frame's character is in the game, in pixels. "
+                    "tooltip": "How tall the root frame's subject is in the game, in pixels. "
                                "Other poses come out as tall as they really are next to it.",
                 }),
                 "remove_jumps": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Turn on for a jump, where the game moves the character up. Takes "
+                    "tooltip": "Turn on for a jump, where the game moves the subject up. Takes "
                                "the height out of the frames and records it as motionOffset. "
                                "Crouching stays. Leave off for a run, or it loses its bounce.",
+                }),
+                "size_adjustment": ("FLOAT", {
+                    "default": 1.0, "min": 0.5, "max": 2.0, "step": 0.01,
+                    "tooltip": "Only if this animation still looks too large or small in the game: "
+                               "1.03 makes it 3% larger, with its feet staying on the ground.",
                 }),
             },
         }
@@ -198,13 +204,16 @@ class StabilizeFramesNode:
         root_mask: torch.Tensor | None = None,
         sprite_height: int = 160,
         remove_jumps: bool = False,
+        size_adjustment: float = 1.0,
     ):
         frames = image.detach().cpu().numpy().astype(np.float32)
         masks = _match_masks(mask, frames)
         if root_frame is not None:
             root = root_frame[0].detach().cpu().numpy().astype(np.float32)
             root_alpha = _root_alpha(root, root_mask)
-            return self._stabilize_by_root(frames, masks, root, root_alpha, sprite_height, remove_jumps)
+            return self._stabilize_by_root(
+                frames, masks, root, root_alpha, sprite_height, remove_jumps, size_adjustment
+            )
         height, width = frames.shape[1:3]
         anchor_point = _parse_anchor(anchor, width, height)
 
@@ -292,10 +301,12 @@ class StabilizeFramesNode:
             output_height,
         )
 
-    def _stabilize_by_root(self, frames, masks, root, root_alpha, sprite_height, remove_jumps):
+    def _stabilize_by_root(
+        self, frames, masks, root, root_alpha, sprite_height, remove_jumps, size_adjustment
+    ):
         alphas = [without_specks(_find_subject(frame_mask).alpha) for frame_mask in masks]
         placement = place_by_root(
-            list(frames), alphas, root, root_alpha, sprite_height, remove_jumps
+            list(frames), alphas, root, root_alpha, sprite_height, remove_jumps, size_adjustment
         )
         output = np.stack([
             crop_to_canvas(np.dstack([frame[..., :3], alpha]), placement, index)
