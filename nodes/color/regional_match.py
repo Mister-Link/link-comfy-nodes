@@ -7,6 +7,8 @@ it's not visible where inpainting happened.
 How it works (same algorithm as the RefMatch desktop tool):
   * only figure pixels are used (alpha / mask; falls back to a solid-backdrop
     detection from the image corners);
+  * each frame's overall colors are first aligned with the reference, so strong
+    drift doesn't confuse the next step;
   * figure pixels are clustered into shared color groups (cap, skin, hair,
     dress, ...); each frame's groups are matched to the reference palette's
     mean/contrast, blended softly between groups so there are no seams;
@@ -29,6 +31,7 @@ CHUNK_SIZE = 1 << 20  # pixels handled at once, to limit memory use
 BLEND_WIDTH = 6.0  # Lab distance over which neighboring color groups blend
 
 # Pass 1: match every frame's palette
+ALIGN_SAMPLES = 60000
 COLOR_GROUPS = 10
 BACKDROP_DISTANCE = 12.0  # Lab distance from the backdrop at which a pixel counts as figure
 TRUSTED_PIXELS = 1500.0  # groups with fewer pixels lean towards the reference
@@ -156,6 +159,56 @@ def _match_groups(
             matched += weights[:, group : group + 1] * moved
         chunks.append(matched)
     return torch.cat(chunks)
+
+
+def _matrix_power(matrix: torch.Tensor, exponent: float) -> torch.Tensor:
+    """Power of a symmetric matrix, e.g. 0.5 for its square root."""
+    values, vectors = torch.linalg.eigh(matrix)
+    return (vectors * values.clamp(min=1e-6) ** exponent) @ vectors.T
+
+
+def _spread(points: torch.Tensor) -> torch.Tensor:
+    # The small diagonal keeps single-color figures invertible.
+    return torch.cov(points.T) + 0.5 * torch.eye(3, device=points.device)
+
+
+def _align_frames(
+    frames: list[_Frame], references: list[torch.Tensor], generator: torch.Generator
+) -> None:
+    """Bring each frame's overall colors close to the reference with one smooth change.
+
+    Grouping pixels by color only works if a frame's colors are already near the
+    reference's; a strong tint or washed-out frame would land in the wrong groups.
+    Updates the frames.
+    """
+    references = [points for points in references if len(points) > COLOR_GROUPS * 10]
+    if not references:
+        return
+    # Aim for the most typical reference, so a few bad frames don't count.
+    means = torch.stack([points.mean(dim=0) for points in references])
+    typical = (means - means.median(dim=0).values).norm(dim=1).argmin()
+    reference = _sample(references[typical], ALIGN_SAMPLES, generator)
+    palette = _sample(reference, 3000, generator)
+    ref_mean, ref_spread = reference.mean(dim=0), _spread(reference)
+
+    for frame in frames:
+        figure = frame.lab[frame.solid]
+        if len(figure) <= COLOR_GROUPS * 10:
+            continue
+        points = _sample(figure, ALIGN_SAMPLES, generator)
+        mean, spread = points.mean(dim=0), _spread(points)
+        # The smallest linear change that gives the frame the reference's mean and spread.
+        root, inverse = _matrix_power(spread, 0.5), _matrix_power(spread, -0.5)
+        change = inverse @ _matrix_power(root @ ref_spread @ root, 0.5) @ inverse
+
+        # Skip it if it doesn't help, e.g. when the reference shows only part of the figure.
+        probe = _sample(points, 3000, generator)
+        aligned = (probe - mean) @ change.T + ref_mean
+        distance, aligned_distance = (
+            torch.cdist(colors, palette).min(dim=1).values.mean() for colors in (probe, aligned)
+        )
+        if aligned_distance < distance:
+            frame.lab[frame.touched] = (frame.lab[frame.touched] - mean) @ change.T + ref_mean
 
 
 def _match_palettes(
@@ -331,6 +384,9 @@ class AnimationMatchShadeColorNode:
                 for frame_lab, frame_alpha in zip(ref_lab, ref_alpha, strict=True)
             ]
 
+        # Its own generator: where aligning is skipped, the next steps give the same result
+        # as without it.
+        _align_frames(frames, references, torch.Generator(device=device).manual_seed(0))
         if not _match_palettes(frames, references, generator):
             return (images, output_mask)
         if len(frames) > 2:
