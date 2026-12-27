@@ -9,8 +9,8 @@ from .sequence import (
     check_restore_inputs,
     dump_metadata,
     frame_mask,
+    gray_frames,
     load_metadata,
-    white_frames,
 )
 
 METADATA_FORMAT = "link-comfy-nodes/wan-loop-bridge-v2"
@@ -70,7 +70,7 @@ class WANLoopBridge:
         "raw_frames",
     )
     OUTPUT_TOOLTIPS = (
-        "Context before the seam, masked replacement frames, and context after the seam.",
+        "Context before the seam, gray placeholder frames to replace, and context after the seam.",
         "White only for frames that will be inserted into the final animation; context frames are black.",
         "Number of frames in the final animation, after WAN Unloop Bridge.",
         "Metadata for WAN Unloop Bridge to remove the seam window and insert only generated frames.",
@@ -180,7 +180,7 @@ class WANLoopBridge:
         segment = torch.cat(
             (
                 frames[keep_end - before : keep_end],
-                white_frames(insert_frames, frames),
+                gray_frames(insert_frames, frames),
                 frames[keep_begin : keep_begin + after],
             )
         )

@@ -26,6 +26,11 @@ def white_frames(count: int, like: torch.Tensor) -> torch.Tensor:
     return like.new_ones((count, *like.shape[1:]))
 
 
+def gray_frames(count: int, like: torch.Tensor) -> torch.Tensor:
+    """Mid-gray is how ComfyUI's VACE node encodes "nothing here"; other colors tint the result."""
+    return like.new_full((count, *like.shape[1:]), 0.5)
+
+
 def frame_mask(generate: list[bool], like: torch.Tensor) -> torch.Tensor:
     """Build a MASK that is white on every frame WAN should generate."""
     flags = torch.tensor(generate, dtype=torch.float32, device=like.device)
