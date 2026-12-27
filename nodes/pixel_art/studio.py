@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from .block_reduction import reduce_to_blocks
+from .dark_lines import remove_dark_lines, remove_outer_outline
 from .point_sampling import repeat_pixels, sample_pixels
 from .helpers import (
     enlarge_pixel_art,
@@ -21,6 +22,10 @@ from .helpers import (
 # Solid colors gives every art pixel this many source pixels, whatever the source's size.
 # kernel_size counts in them, so the same setting looks the same for every clip.
 SOLID_PIXEL_SIZE = 12
+# The drawn outline around the subject is thicker than the lines inside it. Removing lines this
+# thick everywhere would take the eyes along, so it only happens this close to the edge.
+OUTLINE_SIZE = 8
+OUTLINE_REACH = 12
 
 
 def _frame_order(count: int, loop: bool) -> Iterator[int]:
@@ -80,6 +85,13 @@ def _fit_to_blocks(image: torch.Tensor, columns: int, rows: int) -> torch.Tensor
     half = SOLID_PIXEL_SIZE // 2
     moved = torch.cat([color, alpha], dim=-1)[half:, half:].permute(2, 0, 1)[None]
     return F.pad(moved, (0, half, 0, half), mode="replicate")[0].permute(1, 2, 0)
+
+
+def _solid_blocks(image: torch.Tensor, columns: int, rows: int, line_size: int) -> torch.Tensor:
+    fitted = _fit_to_blocks(image, columns, rows)
+    if line_size > 1:
+        fitted = remove_outer_outline(fitted, max(line_size, OUTLINE_SIZE), OUTLINE_REACH)
+    return remove_dark_lines(fitted, line_size)
 
 
 def _shrink(
@@ -267,11 +279,12 @@ class PixelArtStudioNode:
                     {
                         "default": "Blended",
                         "tooltip": (
-                            "Solid colors gives every pixel the main color of the area around "
-                            "it: solid patches, few dark outlines, the same look for small and "
-                            "large clips. kernel_size sets that area, where 12 is one pixel: 8 "
-                            "keeps some outlines, 12 and up is more solid. pixel_size is only "
-                            "used without a width and height. "
+                            "Solid colors paints over thin dark lines, then takes one pixel per "
+                            "block: solid patches, few dark dots, small details stay, and the "
+                            "same look for small and large clips. kernel_size sets how thick a "
+                            "line it removes, where 12 is one pixel of the result: 6 keeps eyes "
+                            "strong, more removes more. The outline around the subject is always "
+                            "removed. pixel_size is only used without a width and height. "
                             "Raw pixel takes one source pixel per block and changes nothing "
                             "about it, exactly like Raw Pixel on coding.tools. With a width or "
                             "height, that is the number of blocks and pixel_size is not used. "
@@ -315,7 +328,9 @@ class PixelArtStudioNode:
             else:
                 columns, rows = (-(-images.shape[axis] // pixel_size) for axis in (2, 1))
             pixel_size = SOLID_PIXEL_SIZE
-            prepare = partial(_fit_to_blocks, columns=columns, rows=rows)
+            prepare = partial(_solid_blocks, columns=columns, rows=rows, line_size=kernel_size)
+            # With the lines gone, one pixel per block keeps small details such as lips.
+            kernel_size = 1
         colors, alphas = _reduce_frames(
             images, pixel_size, kernel_size, alpha_threshold, stability, loop, prepare
         )
