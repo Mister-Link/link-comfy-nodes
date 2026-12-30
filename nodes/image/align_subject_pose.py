@@ -25,6 +25,26 @@ INTERPOLATION = {
     "lanczos": cv2.INTER_LANCZOS4,
 }
 PROPORTION_MODES = ["pad_edge_pixel"]
+# The sizes FluxKontextImageScale picks from: about one megapixel each, on a 16-pixel grid.
+FLUX_SIZES = [
+    (672, 1568),
+    (688, 1504),
+    (720, 1456),
+    (752, 1392),
+    (800, 1328),
+    (832, 1248),
+    (880, 1184),
+    (944, 1104),
+    (1024, 1024),
+    (1104, 944),
+    (1184, 880),
+    (1248, 832),
+    (1328, 800),
+    (1392, 752),
+    (1456, 720),
+    (1504, 688),
+    (1568, 672),
+]
 SKELETON_BACKGROUND = 20  # skeleton renders have a background at most this bright (0-255)
 
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1, including the last pixel
@@ -204,6 +224,11 @@ def _wan_size(width: int, height: int) -> tuple[int, int]:
     )
 
 
+def _flux_size(width: int, height: int) -> tuple[int, int]:
+    """The Flux size closest in shape, like FluxKontextImageScale."""
+    return min(FLUX_SIZES, key=lambda size: abs(width / height - size[0] / size[1]))
+
+
 class AlignSubjectPoseNode:
     """Match each subject's body size and head position to its pose.
 
@@ -221,7 +246,10 @@ class AlignSubjectPoseNode:
 
     @classmethod
     def INPUT_TYPES(cls):
-        generation_size = "Generation size used for WAN. Other formats keep the original pose dimensions."
+        generation_size = (
+            "Output size. wan: width x height on a 16-pixel grid. flux: the one-megapixel Flux size "
+            "closest in shape to width x height. none: the size of the pose images."
+        )
         return {
             "required": {
                 "subject_imgs": ("IMAGE", {"tooltip": "Batch of subject images (1 or more)."}),
@@ -282,7 +310,12 @@ class AlignSubjectPoseNode:
     ):
         check_option(keep_proportion, "keep_proportion", PROPORTION_MODES)
         source_size = (pose_imgs.shape[2], pose_imgs.shape[1])
-        size = _wan_size(width, height) if format == "wan" else source_size
+        if format == "wan":
+            size = _wan_size(width, height)
+        elif format == "flux":
+            size = _flux_size(width, height)
+        else:
+            size = source_size
         interpolation = INTERPOLATION[upscale_method]
         subject_images = subject_imgs.detach().float().cpu().numpy()
         pose_images = pose_imgs.detach().float().cpu().numpy()
