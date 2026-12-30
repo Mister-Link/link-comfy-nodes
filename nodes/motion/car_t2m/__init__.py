@@ -13,7 +13,7 @@ import comfy.model_management as model_management
 import numpy as np
 import torch
 
-from ..motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints
+from ..motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints, without_fingertips
 from . import joints, motion
 
 WEIGHTS_REPO = "mpilligua/CAR-T2M-constraints"
@@ -95,13 +95,14 @@ def generate_motion(
     features = motion.recompose_with_controller(models, body, root_path, heading)
 
     positions, parents, pose = joints.feats369_to_joints(features)
+    positions, parents = without_fingertips(positions, parents.tolist())
     # The rotations come in body space; turn them the way the positions already are.
     to_world = joints.heading_rotations(pose["global_root_heading"].astype(np.float32))
     return Motion(
         text=text,
         fps=FPS,
         positions=positions,
-        parents=parents.tolist(),
+        parents=parents,
         rotations=np.einsum(
             "tij,tqjk->tqik", to_world, pose["global_rot_mats"][:, SMPL_FROM_SOMA]
         ),

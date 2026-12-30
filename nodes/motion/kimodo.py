@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints
+from .motion import MODELS_DIR, SMPL_FROM_SOMA, Motion, waypoints, without_fingertips
 
 CHECKPOINT_REPO = "nvidia/Kimodo-SOMA-RP-v1.2"
 # An ungated copy of Meta's Llama 3, so no Hugging Face login is needed
@@ -157,11 +157,14 @@ def generate_motion(
         if "error" in reply:
             raise RuntimeError(f"Kimodo generation failed: {reply['error']}")
         with np.load(output_path) as arrays:
+            positions, parents = without_fingertips(
+                arrays["positions"], arrays["parents"].tolist()
+            )
             motion = Motion(
                 text=text,
                 fps=reply["fps"],
-                positions=arrays["positions"],
-                parents=arrays["parents"].tolist(),
+                positions=positions,
+                parents=parents,
                 rotations=arrays["rotations"][:, SMPL_FROM_SOMA],
                 root_positions=arrays["root_positions"],
             )
