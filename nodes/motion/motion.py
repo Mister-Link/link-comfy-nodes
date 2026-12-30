@@ -13,8 +13,9 @@ MODELS_DIR = Path(folder_paths.models_dir)
 SMPL_PARENTS = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19]
 # For each SMPL joint, the matching one of Kimodo's and CAR-T2M's 30 joints
 SMPL_FROM_SOMA = [0, 22, 26, 1, 23, 27, 2, 24, 28, 3, 25, 29, 4, 10, 16, 6, 11, 17, 12, 18, 13, 19]
-# The thumb and middle finger tips among those 30. They only clutter the preview.
-SOMA_FINGERTIPS = [14, 15, 20, 21]
+# Those 30 include the face and fingertips, which only clutter the preview.
+SOMA_LEFT_EYE, SOMA_RIGHT_EYE = 8, 9
+SOMA_DETAILS = [7, SOMA_RIGHT_EYE, 14, 15, 20, 21]  # the jaw, one eye, thumbs and fingers
 
 
 @dataclass
@@ -32,11 +33,14 @@ class Motion:
     root_positions: np.ndarray | None = None  # (T, 3)
 
 
-def without_fingertips(
-    positions: np.ndarray, parents: list[int]
-) -> tuple[np.ndarray, list[int]]:
-    """Drop the fingertips from positions (T, 30, 3) and renumber the parents to match."""
-    kept = [joint for joint in range(len(parents)) if joint not in SOMA_FINGERTIPS]
+def simplified(positions: np.ndarray, parents: list[int]) -> tuple[np.ndarray, list[int]]:
+    """Reduce the 30 joints (T, 30, 3) to a plain stick figure, and the parents to match.
+
+    The face becomes one point between the eyes. Without it the figure would end at the neck.
+    """
+    positions = positions.copy()
+    positions[:, SOMA_LEFT_EYE] = positions[:, [SOMA_LEFT_EYE, SOMA_RIGHT_EYE]].mean(axis=1)
+    kept = [joint for joint in range(len(parents)) if joint not in SOMA_DETAILS]
     new_index = {-1: -1} | {joint: index for index, joint in enumerate(kept)}
     return positions[:, kept], [new_index[parents[joint]] for joint in kept]
 
