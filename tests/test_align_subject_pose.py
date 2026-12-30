@@ -33,6 +33,13 @@ def test_flux_size_matches_flux_kontext_image_scale():
     assert all(side % 16 == 0 for size in MODULE.FLUX_SIZES for side in size)
 
 
+def test_qwen_size_is_one_megapixel_in_the_same_shape():
+    assert MODULE._qwen_size(848, 1855) == (704, 1504)
+    assert MODULE._qwen_size(500, 500) == (1024, 1024)
+    assert MODULE._qwen_size(1920, 1080) == (1376, 768)
+    assert all(side % 32 == 0 and side > 0 for side in MODULE._qwen_size(1, 16384))
+
+
 def test_each_format_gives_its_own_output_size():
     figure = types.SimpleNamespace(mask=np.ones((40, 20), np.float32))
     stand_ins = {
@@ -46,7 +53,7 @@ def test_each_format_gives_its_own_output_size():
     for name, stand_in in stand_ins.items():
         setattr(MODULE, name, stand_in)
     try:
-        for format, expected in (("flux", (688, 1504)), ("wan", (848, 1840)), ("none", (384, 864))):
+        for format, expected in (("flux", (688, 1504)), ("qwen", (704, 1504)), ("wan", (848, 1840)), ("none", (384, 864))):
             subject, pose, _, width, height = MODULE.AlignSubjectPoseNode().align_subject_pose(
                 subject_imgs=torch.zeros(1, 40, 20, 3), pose_imgs=torch.zeros(1, 864, 384, 3),
                 width=848, height=1855, upscale_method="area", keep_proportion="pad_edge_pixel",
@@ -61,4 +68,5 @@ def test_each_format_gives_its_own_output_size():
 
 if __name__ == "__main__":
     test_flux_size_matches_flux_kontext_image_scale()
+    test_qwen_size_is_one_megapixel_in_the_same_shape()
     test_each_format_gives_its_own_output_size()

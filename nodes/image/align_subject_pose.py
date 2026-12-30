@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import cv2
@@ -229,6 +230,12 @@ def _flux_size(width: int, height: int) -> tuple[int, int]:
     return min(FLUX_SIZES, key=lambda size: abs(width / height - size[0] / size[1]))
 
 
+def _qwen_size(width: int, height: int) -> tuple[int, int]:
+    """One megapixel in this shape on a 32-pixel grid, like Qwen Image Edit's own pipeline."""
+    scale = math.sqrt(1024 * 1024 / (width * height))
+    return tuple(max(32, round(side * scale / 32) * 32) for side in (width, height))
+
+
 class AlignSubjectPoseNode:
     """Match each subject's body size and head position to its pose.
 
@@ -248,7 +255,8 @@ class AlignSubjectPoseNode:
     def INPUT_TYPES(cls):
         generation_size = (
             "Output size. wan: width x height on a 16-pixel grid. flux: the one-megapixel Flux size "
-            "closest in shape to width x height. none: the size of the pose images."
+            "closest in shape to width x height. qwen: one megapixel in the shape of width x height, on "
+            "a 32-pixel grid. none: the size of the pose images."
         )
         return {
             "required": {
@@ -276,7 +284,7 @@ class AlignSubjectPoseNode:
                 ),
                 "device": (["cpu", "gpu"], {"default": "gpu", "tooltip": "Retained for saved workflows. Alignment uses OpenCV on CPU."}),
                 "format": (
-                    ["none", "flux", "wan"],
+                    ["none", "flux", "qwen", "wan"],
                     {
                         "default": "none",
                         "tooltip": generation_size,
@@ -314,6 +322,8 @@ class AlignSubjectPoseNode:
             size = _wan_size(width, height)
         elif format == "flux":
             size = _flux_size(width, height)
+        elif format == "qwen":
+            size = _qwen_size(width, height)
         else:
             size = source_size
         interpolation = INTERPOLATION[upscale_method]
