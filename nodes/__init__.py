@@ -23,7 +23,7 @@ from .latent import AspectToResolution, SnapToDivisible
 from .model import LoadModel
 from .motion import TextToMotionT2M
 from .pixel_art import PixelArtStudioNode
-from .sampling import KSamplerAdvancedDual
+from .sampling import GlobalSeedNode, KSamplerAdvancedDual
 from .save import BatchImageSave, SaveImageSequenceZip
 from .text import DropdownSelectNode
 from .video import ReplaceAlpha
@@ -50,6 +50,7 @@ __all__ = [
     "CorridorKeyKeyer",
     "CorridorKeyModelLoader",
     "DropdownSelectNode",
+    "GlobalSeedNode",
     "KSamplerAdvancedDual",
     "LoadFolderAnchorNode",
     "LoadFolderFilteredNode",
