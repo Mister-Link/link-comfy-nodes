@@ -177,6 +177,28 @@ class WorkflowAnalyzer:
         return found
 
     @staticmethod
+    def add_projectors(found, models_data):
+        """Add the vision projector (mmproj) that each GGUF text encoder needs.
+
+        ComfyUI-GGUF picks it up by file name from the text encoder's folder, so no
+        node mentions it. Same rule as its gguf_mmproj_loader.
+        """
+        for name, active in list(found.items()):
+            stem, extension = os.path.splitext(name.lower())
+            if extension != ".gguf" or "mmproj" in stem:
+                continue
+            stem = re.sub(r"[-_]?(?:ud-)?i?q[0-9]_[a-z0-9_\-]{1,8}$", "", stem)
+            for entry in models_data if stem else ():
+                projector = entry.get("filename", "")
+                if (
+                    "mmproj" in projector.lower()
+                    and projector.lower().endswith(".gguf")
+                    and stem in projector.lower()
+                ):
+                    found[projector] = found.get(projector, False) or active
+        return found
+
+    @staticmethod
     def extract_safetensors(workflow):
         """Model filenames referenced anywhere in the workflow (kept for callers)."""
         return set(WorkflowAnalyzer.extract_models(workflow))
@@ -635,7 +657,9 @@ async def analyze_models(request):
         body = await request.json()
         workflow = body.get("workflow", {}) or {}
 
-        found = WorkflowAnalyzer.extract_models(workflow)
+        found = WorkflowAnalyzer.add_projectors(
+            WorkflowAnalyzer.extract_models(workflow), models_data
+        )
         results, error = WorkflowAnalyzer.match_models(found, active=found)
 
         if error:
