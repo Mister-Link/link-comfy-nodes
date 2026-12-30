@@ -117,6 +117,30 @@ def _find_content(frames: np.ndarray, method: str, sensitivity: float) -> Box:
     return min(lefts), min(tops), max(rights), max(bottoms)
 
 
+def _read_bbox(bbox: str, width: int, height: int) -> tuple[Box, int]:
+    """Return the box and padding of another Auto Cropper, scaled to this image size."""
+    try:
+        data = json.loads(bbox)
+        left, top, box_width, box_height = (int(data[key]) for key in ("x", "y", "w", "h"))
+        padding = (int(data["width"]) - box_width) // 2
+        # Older bboxes do not say how large their image was.
+        source_width = int(data.get("source_width", width))
+        source_height = int(data.get("source_height", height))
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"bbox must come from another Auto Cropper, got: {bbox!r}") from error
+
+    scale_x, scale_y = width / source_width, height / source_height
+    box = (
+        round(left * scale_x),
+        round(top * scale_y),
+        round((left + box_width) * scale_x),
+        round((top + box_height) * scale_y),
+    )
+    if not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
+        raise ValueError(f"bbox {box} does not fit in frames of {width}x{height}")
+    return box, round(padding * (scale_x + scale_y) / 2)
+
+
 def _pad(
     image: np.ndarray, left: int, top: int, right: int, bottom: int, color: np.ndarray | None
 ) -> np.ndarray:
@@ -131,14 +155,17 @@ def _pad(
     if color is not None:
         padded[:] = color
     else:
-        rows = {slice(0, top): image[0], slice(top + height, None): image[-1]}
-        columns = {slice(0, left): image[:, 0], slice(left + width, None): image[:, -1]}
-        for row, row_pixels in rows.items():
+        rows = ((slice(0, top), image[0]), (slice(top + height, None), image[-1]))
+        columns = (
+            (slice(0, left), image[:, 0]),
+            (slice(left + width, None), image[:, -1]),
+        )
+        for row, row_pixels in rows:
             padded[row] = row_pixels.mean(axis=0)
-        for column, column_pixels in columns.items():
+        for column, column_pixels in columns:
             padded[:, column] = column_pixels.mean(axis=0)
-        for row, row_pixels in rows.items():
-            for column, column_pixels in columns.items():
+        for row, row_pixels in rows:
+            for column, column_pixels in columns:
                 padded[row, column] = (
                     row_pixels.mean(axis=0) + column_pixels.mean(axis=0)
                 ) / 2
@@ -248,6 +275,17 @@ class AutoCropperNode:
             },
             "optional": {
                 "alpha": ("MASK",),
+                "bbox": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": (
+                            "The bbox of another Auto Cropper. Crops these frames to that same "
+                            "area, padding included, instead of looking for content; method, "
+                            "sensitivity and padding are ignored. Scales with the frame size."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -261,6 +299,7 @@ class AutoCropperNode:
         use_image_padding: bool,
         pad_edge_pixel: bool = False,
         alpha: torch.Tensor | None = None,
+        bbox: str | None = None,
     ):
         method = RENAMED_METHODS.get(method, method)
         check_option(method, "method", METHODS)
@@ -268,7 +307,11 @@ class AutoCropperNode:
         if images.ndim != 4:
             raise ValueError(f"Expected frames with shape (N, H, W, C), got {images.shape}")
         masks = _match_alpha(alpha, images)
-        box = _find_content(images, method, sensitivity)
+        image_height, image_width = images.shape[1:3]
+        if bbox is None:
+            box = _find_content(images, method, sensitivity)
+        else:
+            box, padding = _read_bbox(bbox, image_width, image_height)
 
         image_fill = mask_fill = None
         if not pad_edge_pixel:
@@ -283,12 +326,14 @@ class AutoCropperNode:
 
         cropped_frames = crop(images, image_fill)
         left, top, right, bottom = box
-        bbox = {
+        used_bbox = {
             "x": left,
             "y": top,
             "w": right - left,
             "h": bottom - top,
             "width": cropped_frames.shape[2],
             "height": cropped_frames.shape[1],
+            "source_width": image_width,
+            "source_height": image_height,
         }
-        return (cropped_frames, crop(masks, mask_fill), json.dumps(bbox))
+        return (cropped_frames, crop(masks, mask_fill), json.dumps(used_bbox))
