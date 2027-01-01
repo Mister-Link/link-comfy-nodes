@@ -36,10 +36,11 @@ SKELETON_PALETTES = (
 
 @dataclass
 class Body:
-    """Bone lengths in pixels (torso, thigh, shin) and the center of the head."""
+    """Bone lengths in pixels (torso, thigh, shin) and the centers of the head and torso."""
 
     bones: dict[str, float] = field(default_factory=dict)
     head: tuple[float, float] | None = None
+    torso: tuple[float, float] | None = None
 
 
 def scale_between(source: Body, target: Body) -> float | None:
@@ -131,9 +132,17 @@ def character_body(session, image: np.ndarray, box) -> Body:
             add("thigh", points[hip], points[knee])
         if seen[knee] and seen[ankle]:
             add("shin", points[knee], points[ankle])
-    head = [i for i in HEAD if seen[i]]
-    center = points[head].mean(0) if head else None
-    return Body(bones, None if center is None else (float(center[0]), float(center[1])))
+    def center(joints):
+        found = [points[i] for i in joints if seen[i]]
+        return np.mean(found, axis=0) if found else None
+
+    head, shoulders, hips = center(HEAD), center(SHOULDERS), center(HIPS)
+    torso = None if shoulders is None or hips is None else (shoulders + hips) / 2
+    return Body(bones, _point(head), _point(torso))
+
+
+def _point(xy) -> tuple[float, float] | None:
+    return None if xy is None else (float(xy[0]), float(xy[1]))
 
 
 def _bone(hsv, body_mask, hue):
@@ -162,7 +171,7 @@ def _chain(a, b):
 
 
 def skeleton_body(image: np.ndarray) -> Body:
-    """Bone lengths of a skeleton render; empty when the limb colors are not recognized."""
+    """Bone lengths and torso center of a skeleton render; empty when the limb colors are not recognized."""
     rgb = (image[..., :3] * 255).clip(0, 255).astype(np.uint8)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     count, labels, stats, _ = cv2.connectedComponentsWithStats((hsv[..., 2] > 20).astype(np.uint8), 8)
@@ -171,8 +180,10 @@ def skeleton_body(image: np.ndarray) -> Body:
     body_mask = labels == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())  # leaves out face and hands
 
     best: dict[str, float] = {}
+    best_torso = None
     for palette in SKELETON_PALETTES:
         bones: dict[str, float] = {}
+        torsos = []
         for side in palette:
             torso, thigh, shin = (_bone(hsv, body_mask, hue) for hue in side)
             # The palettes share hues, so only accept limbs that join up like a leg.
@@ -183,6 +194,9 @@ def skeleton_body(image: np.ndarray) -> Body:
             for name, ends in (("torso", torso), ("thigh", thigh), ("shin", shin)):
                 if ends is not None:
                     bones[name] = max(bones.get(name, 0.0), float(np.linalg.norm(ends[0] - ends[1])))
+            if torso is not None:
+                torsos.append((torso[0] + torso[1]) / 2)
         if (len(bones), sum(bones.values())) > (len(best), sum(best.values())):
             best = bones
-    return Body(best)
+            best_torso = np.mean(torsos, axis=0) if torsos else None
+    return Body(best, torso=_point(best_torso))

@@ -61,6 +61,16 @@ class _Figure:
     body: Body
 
 
+@dataclass
+class _Match:
+    """Scale and x, y offset that put a subject on its poses, and the body's x position there."""
+
+    scale: float
+    x: float
+    y: float
+    center: float
+
+
 def _edge_color(image: np.ndarray) -> np.ndarray:
     border = np.concatenate([image[0], image[-1], image[:, 0], image[:, -1]])
     return np.median(border, axis=0).astype(np.float32)
@@ -141,8 +151,7 @@ def _measure_pose(pose: np.ndarray, detector) -> _Figure | None:
     return _Figure(mask, _bounding_box(mask), body.head, body)
 
 
-def _match(subject: _Figure, pose: _Figure) -> tuple[float, float, float]:
-    """Return the scale and x, y offset that give the subject the pose's size and head position."""
+def _scale(subject: _Figure, pose: _Figure) -> float:
     scale = scale_between(subject.body, pose.body)
     if scale is None:
         subject_height = subject.box[3] - subject.head[1]
@@ -150,18 +159,25 @@ def _match(subject: _Figure, pose: _Figure) -> tuple[float, float, float]:
         if subject_height <= 0 or pose_height <= 0:
             raise ValueError("Align Subject & Pose needs visible body content below each face")
         scale = pose_height / subject_height
-    if subject.body.head and pose.body.head:
-        subject_head, pose_head = subject.body.head, pose.body.head
+    return scale
+
+
+def _anchors(subject: _Figure, pose: _Figure) -> tuple[np.ndarray, np.ndarray]:
+    """The same spot of the body in both images.
+
+    The torso sits in the middle of the body whichever way it faces. The face sticks out to
+    one side, so a subject looking the other way than its poses would land beside them.
+    """
+    if subject.body.torso and pose.body.torso:
+        pair = subject.body.torso, pose.body.torso
+    elif subject.body.head and pose.body.head:
+        pair = subject.body.head, pose.body.head
     else:
-        subject_head, pose_head = subject.head, pose.head
-    return (
-        scale,
-        pose_head[0] - scale * subject_head[0],
-        pose_head[1] - scale * subject_head[1],
-    )
+        pair = subject.head, pose.head
+    return np.array(pair[0]), np.array(pair[1])
 
 
-def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[np.ndarray]:
+def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[_Match]:
     """Match every subject to its poses; the shorter batch repeats.
 
     A subject with several poses gets the median. One that only meets blank frames is
@@ -172,26 +188,37 @@ def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[n
         pairs = range(s, max(len(subjects), len(poses)), len(subjects))
         paired = [poses[i % len(poses)] for i in pairs]
         targets = [p for p in paired if p is not None] or [p for p in poses if p is not None]
-        matches.append(np.median([_match(subject, pose) for pose in targets], axis=0))
+        scale = float(np.median([_scale(subject, pose) for pose in targets]))
+        anchors = [_anchors(subject, pose) for pose in targets]
+        x, y = np.median([there - scale * here for here, there in anchors], axis=0)
+        center = float(np.median([there[0] for _, there in anchors]))
+        matches.append(_Match(scale, float(x), float(y), center))
     return matches
 
 
 def _fit_canvas(
     subjects: list[_Figure],
-    matches: list[np.ndarray],
+    matches: list[_Match],
     poses: list[_Figure | None],
     size: tuple[int, int],
     pad_factor: float,
 ) -> tuple[float, float, float]:
-    """Return one scale and x, y offset that fit all subjects and poses on the canvas."""
+    """Return one scale and x, y offset that fit all subjects and poses on the canvas.
+
+    Subjects get equal room on both sides of the body, so that the framing stays the same
+    whichever way the face, hat or hair points.
+    """
 
     def corners(box: Box) -> np.ndarray:
         # Boxes name the outermost pixels; extend them to the edges of those.
         return np.asarray(box).reshape(2, 2) + [[-0.5], [0.5]]
 
     boxes = [corners(pose.box) for pose in poses if pose is not None]
-    for subject, (scale, dx, dy) in zip(subjects, matches, strict=True):
-        boxes.append(corners(subject.box) * scale + [dx, dy])
+    for subject, match in zip(subjects, matches, strict=True):
+        box = corners(subject.box) * match.scale + [match.x, match.y]
+        reach = np.abs(box[:, 0] - match.center).max()
+        box[:, 0] = match.center - reach, match.center + reach
+        boxes.append(box)
     low = np.min([box[0] for box in boxes], axis=0)
     high = np.max([box[1] for box in boxes], axis=0)
 
@@ -237,10 +264,11 @@ def _qwen_size(width: int, height: int) -> tuple[int, int]:
 
 
 class AlignSubjectPoseNode:
-    """Match each subject's body size and head position to its pose.
+    """Match each subject's body size and torso position to its pose.
 
     Size comes from bone lengths, so crouched and jumping poses keep the right scale.
-    If the joints cannot be found, the outlines are compared instead.
+    Position comes from the torso, so it does not matter which way either of them faces.
+    If the joints cannot be found, the outlines and heads are compared instead.
 
     Returns one image per subject. All subjects and skeletons are framed together, so the
     crop stays fixed throughout the batch.
@@ -341,8 +369,8 @@ class AlignSubjectPoseNode:
         fit, dx, dy = _fit_canvas(subjects, matches, poses, size, pad_factor)
 
         aligned = []
-        for image, subject, (scale, x, y) in zip(subject_images, subjects, matches, strict=True):
-            transform = (fit * scale, fit * x + dx, fit * y + dy)
+        for image, subject, match in zip(subject_images, subjects, matches, strict=True):
+            transform = (fit * match.scale, fit * match.x + dx, fit * match.y + dy)
             background = _edge_color(image)
             placed = _place(image, transform, size, interpolation, background)
             # Fill everything around the subject, not only what lies outside its image.
@@ -362,5 +390,5 @@ class AlignSubjectPoseNode:
                     ]
                 ).clip(0.0, 1.0)
             )
-        scale = fit * float(np.mean([match[0] for match in matches]))
+        scale = fit * float(np.mean([match.scale for match in matches]))
         return torch.from_numpy(np.stack(aligned)), framed_poses, scale, *size

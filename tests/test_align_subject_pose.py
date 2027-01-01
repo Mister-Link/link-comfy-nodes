@@ -46,7 +46,7 @@ def test_each_format_gives_its_own_output_size():
         "load_detector": lambda: None,
         "_measure_pose": lambda image, detector: figure,
         "_measure_character": lambda image, detector: figure,
-        "_match_batch": lambda subjects, poses: [(1.0, 0.0, 0.0)],
+        "_match_batch": lambda subjects, poses: [MODULE._Match(1.0, 0.0, 0.0, 0.0)],
         "_fit_canvas": lambda *args: (1.0, 0.0, 0.0),
     }
     originals = {name: getattr(MODULE, name) for name in stand_ins}
@@ -66,7 +66,33 @@ def test_each_format_gives_its_own_output_size():
             setattr(MODULE, name, original)
 
 
+def _figure(facing_left: bool, torso: bool = True):
+    """A body 300 wide and 1000 tall, its face and hair sticking out to opposite sides."""
+    box, face, body = (100, 50, 400, 1050), (180.0, 200.0), (230.0, 450.0)
+    if not facing_left:
+        box, face, body = (100, 50, 400, 1050), (320.0, 200.0), (270.0, 450.0)
+    bones = {"torso": 270.0, "thigh": 200.0, "shin": 200.0}
+    joints = MODULE.Body(bones, face, body if torso else None)
+    return MODULE._Figure(np.ones((1, 1), bool), box, face, joints)
+
+
+def test_facing_changes_neither_size_nor_height():
+    for torso in (True, False):  # without a torso, the heads are lined up instead
+        for pose_left in (True, False):
+            results = []
+            for subject_left in (True, False):
+                subject, pose = _figure(subject_left, torso), _figure(pose_left, torso)
+                (match,) = MODULE._match_batch([subject], [pose])
+                fit, _, dy = MODULE._fit_canvas([subject], [match], [pose], (480, 1088), 0.1)
+                here, there = (f.body.torso or f.body.head for f in (subject, pose))
+                assert np.isclose(here[0] * match.scale + match.x, there[0])
+                results.append((fit * match.scale, fit * match.y + dy))
+            if torso:
+                assert np.allclose(*results), (pose_left, results)
+
+
 if __name__ == "__main__":
     test_flux_size_matches_flux_kontext_image_scale()
     test_qwen_size_is_one_megapixel_in_the_same_shape()
     test_each_format_gives_its_own_output_size()
+    test_facing_changes_neither_size_nor_height()
