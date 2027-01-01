@@ -157,7 +157,7 @@ class TextToMotionT2M:
             "required": {
                 "model_type": (list(FBX_STACK_NAMES), {"default": "Kimodo"}),
                 "text": ("STRING", {"multiline": True, "default": "A person walks forward."}),
-                "seed": ("INT", {"default": 42, "min": 0, "max": 0x7FFFFFFF}),
+                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFF}),
                 "filename_prefix": ("STRING", {"default": "motion"}),
             },
             "optional": {

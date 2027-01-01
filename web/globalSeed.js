@@ -2,7 +2,8 @@ import { app } from "../../scripts/app.js";
 import { findWidget, runAfter } from "./shared.js";
 
 const NODE_NAME = "Global Seed";
-const MAX_SEED = 2 ** 50; // nodes/sampling/global_seed.py has it too
+const MAX_RANDOM_SEED = 2 ** 32 - 1; // the highest that NumPy takes
+const MAX_SEED = 2 ** 64 - 2048; // the highest number JavaScript has below ComfyUI's limit
 const SEED_WIDGETS = ["seed", "noise_seed", "seed_num"];
 const MUTED = 2;
 const BYPASSED = 4;
@@ -11,12 +12,11 @@ const PADDING = 6;
 
 let runStarting = false; // from pressing Run until the prompt is built
 
-const randomSeed = () => Math.floor(Math.random() * (MAX_SEED + 1));
+const randomSeed = () => Math.floor(Math.random() * (MAX_RANDOM_SEED + 1));
 
 function nextSeed(seed, action) {
-  seed = Math.min(seed, MAX_SEED); // older workflows can hold a larger one
-  if (action.startsWith("increment")) return seed < MAX_SEED ? seed + 1 : 0;
-  if (action.startsWith("decrement")) return seed > 0 ? seed - 1 : MAX_SEED;
+  if (action.startsWith("increment")) return seed < Number.MAX_SAFE_INTEGER ? seed + 1 : 0;
+  if (action.startsWith("decrement")) return seed > 0 ? Math.min(seed, Number.MAX_SAFE_INTEGER) - 1 : MAX_RANDOM_SEED;
   if (action.startsWith("randomize")) return randomSeed();
   return seed;
 }
@@ -83,7 +83,9 @@ app.registerExtension({
   nodeCreated(node) {
     if (node.comfyClass !== NODE_NAME) return;
 
-    findWidget(node, "value").beforeQueued = () => {
+    const value = findWidget(node, "value");
+    value.options.max = MAX_SEED;
+    value.beforeQueued = () => {
       runStarting = true;
     };
     const button = node.addWidget("button", "🎲 Random Seed", null, () => {

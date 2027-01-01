@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-MAX_SEED = 2**50  # where ComfyUI's own randomize stops; web/globalSeed.js has it too
+MAX_SEED = 2**64 - 1  # same as KSampler
 
 
 class GlobalSeedNode:
