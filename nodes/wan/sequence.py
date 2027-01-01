@@ -22,10 +22,6 @@ def previous_wan_length(count: int) -> int:
     return count - (count - 1) % 4
 
 
-def white_frames(count: int, like: torch.Tensor) -> torch.Tensor:
-    return like.new_ones((count, *like.shape[1:]))
-
-
 def gray_frames(count: int, like: torch.Tensor) -> torch.Tensor:
     """Mid-gray is how ComfyUI's VACE node encodes "nothing here"; other colors tint the result."""
     return like.new_full((count, *like.shape[1:]), 0.5)

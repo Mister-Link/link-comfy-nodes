@@ -11,10 +11,10 @@ from .sequence import (
     check_restore_inputs,
     dump_metadata,
     frame_mask,
+    gray_frames,
     load_metadata,
     next_wan_length,
     previous_wan_length,
-    white_frames,
 )
 
 METADATA_FORMAT = "link-comfy-nodes/wan-connect-v2"
@@ -73,7 +73,7 @@ def _join(parts: list[torch.Tensor], blank_count: int) -> _Sequence:
     gaps = [*_split_evenly(blank_count, len(parts) - 1), 0]
     frames, generate = [], []
     for part, gap in zip(parts, gaps, strict=True):
-        frames += [part, white_frames(gap, part)]
+        frames += [part, gray_frames(gap, part)]
         generate += [False] * len(part) + [True] * gap
     return _Sequence(torch.cat(frames), generate)
 
@@ -126,7 +126,7 @@ def _context_segment(
 
     missing = (1 - len(segment)) % 4
     if missing and add_frames:
-        segment.insert(gap_end - start, white_frames(missing, segment.frames), generate=True)
+        segment.insert(gap_end - start, gray_frames(missing, segment.frames), generate=True)
     elif missing:
         try:
             before, after = _split_within(missing, start, len(sequence) - end)
@@ -154,7 +154,7 @@ class WANConnectFrames:
         "context_frames",
     )
     OUTPUT_TOOLTIPS = (
-        "Only the context segment spanning every masked gap.",
+        "Only the context segment spanning every masked gap, with gray placeholder frames in the gaps.",
         "Black for context frames and white for frames to inpaint.",
         "Metadata for WAN Unconnect Frames.",
         "Full internal WAN sequence passed through for WAN Unconnect Frames.",
@@ -180,7 +180,7 @@ class WANConnectFrames:
                         "min": 0,
                         "max": 9999,
                         "step": 1,
-                        "tooltip": "Number of white frames to use for transitions between sections. Same-frame-count mode may trim source frames to preserve the requested total.",
+                        "tooltip": "Number of gray placeholder frames to use for transitions between sections. Same-frame-count mode may trim source frames to preserve the requested total.",
                     },
                 ),
                 "context_frames": (
