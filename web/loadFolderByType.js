@@ -184,16 +184,12 @@ app.registerExtension({
     const coordinates = createElement("span", "");
     marker.append(coordinates);
     imageArea.append(canvas, marker);
-    const frameCount = createElement("span", "", "0 frames");
-    const removeAnchor = createElement("span", "lc-folder-remove-anchor", "✕ anchor");
-    removeAnchor.title = "Remove the anchor";
-    const status = createElement("div", "lc-folder-status");
-    status.append(frameCount, removeAnchor);
+    const status = createElement("div", "lc-folder-status", "0 frames");
     const preview = new FolderPreview(node, () => {
       const { total, image } = preview;
       const selected = preview.urls.length;
       const size = image ? `, ${image.width} x ${image.height}` : "";
-      frameCount.textContent = preview.loading
+      status.textContent = preview.loading
         ? `Loading ${preview.loaded} of ${selected} frames`
         : `${total > selected ? `${selected} of ${total}` : total} frames${size}`;
       canvas.hidden = !image;
@@ -208,9 +204,7 @@ app.registerExtension({
 
     function showAnchor() {
       const [x, y] = anchorWidgets.map((widget) => widget.value);
-      const isSet = x >= 0 && y >= 0;
-      removeAnchor.hidden = !isSet;
-      marker.hidden = !isSet || !preview.image;
+      marker.hidden = x < 0 || y < 0 || !preview.image;
       if (marker.hidden) return;
       const { width, height } = preview.image;
       coordinates.textContent = `(${x}, ${y})`;
@@ -225,7 +219,7 @@ app.registerExtension({
       showAnchor();
     }
 
-    canvas.title = "Click to set the anchor";
+    canvas.title = "Click to set the anchor, right-click it to remove it";
     canvas.addEventListener("click", ({ offsetX, offsetY }) => {
       const { width, height } = preview.image;
       setAnchor(
@@ -233,7 +227,15 @@ app.registerExtension({
         Math.min(Math.round((offsetY / canvas.offsetHeight) * height), height - 1),
       );
     });
-    removeAnchor.addEventListener("click", () => setAnchor(-1, -1));
+    imageArea.addEventListener("contextmenu", (event) => {
+      if (marker.hidden) return;
+      const { x, y, width, height } = marker.getBoundingClientRect();
+      const distance = Math.hypot(event.clientX - x - width / 2, event.clientY - y - height / 2);
+      if (distance > width) return; // not near the cross: show the usual menu
+      event.preventDefault();
+      event.stopPropagation();
+      setAnchor(-1, -1);
+    });
     new ResizeObserver(showAnchor).observe(canvas);
 
     const root = createElement("div", "lc-folder");

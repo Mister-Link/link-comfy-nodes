@@ -141,15 +141,8 @@ input.lc-folder-value {
   bottom: auto;
 }
 
-.lc-folder-anchor[hidden],
-.lc-folder-remove-anchor[hidden] {
+.lc-folder-anchor[hidden] {
   display: none;
-}
-
-.lc-folder-remove-anchor {
-  margin-left: 8px;
-  color: #00e0ff;
-  cursor: pointer;
 }
 
 .lc-folder-status {
