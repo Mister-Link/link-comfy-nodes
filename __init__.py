@@ -3,6 +3,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from .nodes import (
+    AddBackgroundColorNode,
     AlignFramesToRootNode,
     AlignSubjectPoseNode,
     AnimationMatchShadeColorNode,
@@ -53,6 +54,7 @@ NODE_CLASS_MAPPINGS = {
     "Snap to Divisible": SnapToDivisible,
     "Hex or 24 Bit Color": ColorParserNode,
     "Get Background Color": GetBackgroundColorNode,
+    "Add Background Color": AddBackgroundColorNode,
     "Match Colors to Reference": MatchColorsToReferenceNode,
     "Animation Match Shade & Color": AnimationMatchShadeColorNode,
     "Shift Pose Frames": ShiftPoseFramesNode,
@@ -93,6 +95,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Snap to Divisible": "Snap to Divisible",
     "Hex or 24 Bit Color": "Convert Color Format",
     "Get Background Color": "Get Background Color",
+    "Add Background Color": "Add Background Color",
     "Match Colors to Reference": "Match Colors to Reference",
     "Animation Match Shade & Color": "Animation Match Shade & Color",
     "Shift Pose Frames": "Shift Pose Frames",

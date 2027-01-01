@@ -1,6 +1,7 @@
 """Node implementations grouped by domain."""
 
 from .color import (
+    AddBackgroundColorNode,
     AnimationMatchShadeColorNode,
     ColorParserNode,
     GetBackgroundColorNode,
@@ -41,6 +42,7 @@ from .wan import (
 )
 
 __all__ = [
+    "AddBackgroundColorNode",
     "AlignFramesToRootNode",
     "AlignSubjectPoseNode",
     "AnimationMatchShadeColorNode",

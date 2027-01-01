@@ -1,6 +1,7 @@
 import re
 
 HEX_PATTERN = re.compile(r"#?([0-9a-fA-F]{1,6})")
+RGB_PATTERN = re.compile(r"(?:rgb)?\s*[(\[]?\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[)\]]?", re.I)
 
 
 def parse_hex_color(
@@ -31,3 +32,28 @@ def parse_color_value(value: str | int) -> tuple[int, str, str]:
         return 0, "Invalid", "0, 0, 0"
     red, green, blue = number.to_bytes(3, "big")
     return number, f"#{number:06X}", f"{red}, {green}, {blue}"
+
+
+def parse_any_color(value: str | int) -> tuple[int, int, int]:
+    """Read a hex, rgb or 24-bit integer color and return it as RGB (0-255).
+
+    A number is always a 24-bit color. As text, up to six hex digits count as hex, like in
+    parse_color_value. Raises ValueError instead of guessing when it can't read the color.
+    """
+    if isinstance(value, int):
+        if 0 <= value <= 0xFFFFFF:
+            return tuple(value.to_bytes(3, "big"))
+    else:
+        text = str(value).strip()
+        rgb = RGB_PATTERN.fullmatch(text)
+        if rgb and all(int(part) <= 255 for part in rgb.groups()):
+            return tuple(int(part) for part in rgb.groups())
+        if re.fullmatch(r"#[0-9a-fA-F]{3}", text):
+            return parse_hex_color(text)
+        number, name, _ = parse_color_value(text)
+        if name != "Invalid":
+            return tuple(number.to_bytes(3, "big"))
+    raise ValueError(
+        f"Could not read the color {value!r}. Use hex (#537CA6), rgb (83, 124, 166) "
+        "or a 24-bit number (5471398)."
+    )
