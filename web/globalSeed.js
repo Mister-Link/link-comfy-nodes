@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { findWidget, runAfter } from "./shared.js";
 
 const NODE_NAME = "Global Seed";
-const MAX_SEED = 2 ** 50;
+const MAX_SEED = 2147483647; // nodes/sampling/global_seed.py has it too
 const SEED_WIDGETS = ["seed", "noise_seed", "seed_num"];
 const MUTED = 2;
 const BYPASSED = 4;
@@ -14,6 +14,7 @@ let runStarting = false; // from pressing Run until the prompt is built
 const randomSeed = () => Math.floor(Math.random() * (MAX_SEED + 1));
 
 function nextSeed(seed, action) {
+  seed = Math.min(seed, MAX_SEED); // older workflows can hold a larger one
   if (action.startsWith("increment")) return seed < MAX_SEED ? seed + 1 : 0;
   if (action.startsWith("decrement")) return seed > 0 ? seed - 1 : MAX_SEED;
   if (action.startsWith("randomize")) return randomSeed();
