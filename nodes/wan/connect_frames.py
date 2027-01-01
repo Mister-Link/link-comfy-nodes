@@ -8,10 +8,11 @@ import torch
 
 from ...utils import check_option, image_batch
 from .sequence import (
+    BLANK_COLORS,
+    blank_frames,
     check_restore_inputs,
     dump_metadata,
     frame_mask,
-    gray_frames,
     load_metadata,
     next_wan_length,
     previous_wan_length,
@@ -68,12 +69,12 @@ class _Sequence:
         self.padding.extend(range(index, index + count))
 
 
-def _join(parts: list[torch.Tensor], blank_count: int) -> _Sequence:
+def _join(parts: list[torch.Tensor], blank_count: int, blank_color: str) -> _Sequence:
     """Join the parts, spreading the blank frames evenly over the gaps between them."""
     gaps = [*_split_evenly(blank_count, len(parts) - 1), 0]
     frames, generate = [], []
     for part, gap in zip(parts, gaps, strict=True):
-        frames += [part, gray_frames(gap, part)]
+        frames += [part, blank_frames(gap, part, blank_color)]
         generate += [False] * len(part) + [True] * gap
     return _Sequence(torch.cat(frames), generate)
 
@@ -83,6 +84,7 @@ def _context_segment(
     context: int,
     add_frames: bool,
     loop_frames: torch.Tensor | None,
+    blank_color: str,
 ) -> tuple[_Sequence, int, int]:
     """Cut out the gaps plus their context, at a length WAN can sample.
 
@@ -126,7 +128,8 @@ def _context_segment(
 
     missing = (1 - len(segment)) % 4
     if missing and add_frames:
-        segment.insert(gap_end - start, gray_frames(missing, segment.frames), generate=True)
+        blanks = blank_frames(missing, segment.frames, blank_color)
+        segment.insert(gap_end - start, blanks, generate=True)
     elif missing:
         try:
             before, after = _split_within(missing, start, len(sequence) - end)
@@ -154,7 +157,7 @@ class WANConnectFrames:
         "context_frames",
     )
     OUTPUT_TOOLTIPS = (
-        "Only the context segment spanning every masked gap, with gray placeholder frames in the gaps.",
+        "Only the context segment spanning every masked gap, with blank placeholder frames in the gaps.",
         "Black for context frames and white for frames to inpaint.",
         "Metadata for WAN Unconnect Frames.",
         "Full internal WAN sequence passed through for WAN Unconnect Frames.",
@@ -180,7 +183,7 @@ class WANConnectFrames:
                         "min": 0,
                         "max": 9999,
                         "step": 1,
-                        "tooltip": "Number of gray placeholder frames to use for transitions between sections. Same-frame-count mode may trim source frames to preserve the requested total.",
+                        "tooltip": "Number of blank placeholder frames to use for transitions between sections. Same-frame-count mode may trim source frames to preserve the requested total.",
                     },
                 ),
                 "context_frames": (
@@ -205,6 +208,14 @@ class WANConnectFrames:
                     {
                         "default": False,
                         "tooltip": "Build a seamless loop from section_1_frames alone. Its first frame becomes the end-cap anchor instead of core content, so it is not duplicated when the output repeats. section_2_frames, start_frame, and end_frame are ignored.",
+                    },
+                ),
+                # Last, because saved workflows store widget values by position.
+                "blank_color": (
+                    list(BLANK_COLORS),
+                    {
+                        "default": "grey",
+                        "tooltip": "Color of the blank frames WAN fills in. Grey is what VACE reads as empty; black and white can tint the result.",
                     },
                 ),
             },
@@ -240,8 +251,10 @@ class WANConnectFrames:
         section_2_frames: torch.Tensor | None = None,
         start_frame: torch.Tensor | None = None,
         end_frame: torch.Tensor | None = None,
+        blank_color: str = "grey",
     ):
         check_option(preference, "preference", PREFERENCES)
+        check_option(blank_color, "blank_color", list(BLANK_COLORS))
         section_1 = image_batch(section_1_frames, "section_1_frames")
         section_2 = start = end = loop_frames = None
         if loop:
@@ -296,7 +309,7 @@ class WANConnectFrames:
         start_caps = [] if start is None else [start.repeat(cap_size, 1, 1, 1)]
         end_caps = [] if end is None else [end.repeat(cap_size, 1, 1, 1)]
         parts = [part.to(section_1) for part in (*start_caps, *kept, *end_caps)]
-        sequence = _join(parts, core_length - sum(map(len, kept)))
+        sequence = _join(parts, core_length - sum(map(len, kept)), blank_color)
         total = len(sequence)
         caps = [
             *range(len(start_caps) * cap_size),
@@ -304,7 +317,7 @@ class WANConnectFrames:
         ]
 
         segment, segment_start, segment_end = _context_segment(
-            sequence, context_frames, add_frames, loop_frames
+            sequence, context_frames, add_frames, loop_frames, blank_color
         )
         metadata = dump_metadata(
             METADATA_FORMAT,
