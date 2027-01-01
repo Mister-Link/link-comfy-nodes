@@ -2,6 +2,7 @@ import { api } from "../../scripts/api.js";
 import { findWidget, runAfter } from "./shared.js";
 
 const FRAMES_PER_SECOND = 12;
+const PARALLEL_LOADS = 8;
 
 export const PAGING_WIDGETS = ["image_load_cap", "skip_first_images", "select_every_nth"];
 
@@ -17,14 +18,16 @@ export class FolderPreview {
     this.onChange = onChange;
     this.urls = [];
     this.total = 0; // all frames in the folder, including those that aren't selected
-    this.image = null; // the frame to show, once it has loaded
+    this.image = null; // the frame to show, once all have loaded
+    this.loading = false;
+    this.loaded = 0; // frames loaded so far
     this.failed = false;
 
     for (const name of ["directory", ...PAGING_WIDGETS]) {
       runAfter(findWidget(node, name), "callback", () => this.refresh());
     }
     runAfter(node, "onExecuted", ({ fast_images }) => this.play(fast_images ?? []));
-    runAfter(node, "onRemoved", () => clearInterval(this.timer));
+    runAfter(node, "onRemoved", () => this.stop());
   }
 
   /** Ask the server which frames are selected now. */
@@ -53,37 +56,55 @@ export class FolderPreview {
   play(frames) {
     const urls = frames.map(viewUrl);
     this.total = Math.max(this.total, urls.length);
-    if (urls.join() !== this.urls.join()) {
-      clearInterval(this.timer);
-      this.urls = urls;
-      this.images = [];
-      this.image = null;
-      if (urls.length) this.show(0);
-      if (urls.length > 1) {
-        this.timer = setInterval(
-          () => this.show((this.index + 1) % urls.length),
-          1000 / FRAMES_PER_SECOND,
-        );
-      }
-    }
+    const nothingLoaded = !this.loading && !this.image;
+    if (urls.join() !== this.urls.join() || nothingLoaded) this.load(urls);
     this.onChange();
   }
 
-  show(index) {
-    this.index = index;
-    let image = this.images[index];
-    if (!image) {
-      image = this.images[index] = new Image();
-      image.src = this.urls[index];
-    }
-    const display = () => {
-      if (image !== this.images[this.index]) return; // the preview has moved on
-      this.failed = !image.naturalWidth;
-      this.image = this.failed ? null : image;
+  /** Load every frame before showing any, so the first loop doesn't flicker. */
+  async load(urls) {
+    this.stop();
+    this.urls = urls;
+    this.loading = urls.length > 0;
+    const images = [];
+    let next = 0;
+    const loadNext = async () => {
+      while (next < urls.length && urls === this.urls) {
+        const index = next++;
+        const image = new Image();
+        image.src = urls[index];
+        try {
+          await image.decode();
+          images[index] = image;
+        } catch {
+          // Leave out a frame that can't be shown.
+        }
+        if (urls !== this.urls) return; // other frames were selected meanwhile
+        this.loaded++;
+        this.onChange();
+      }
+    };
+    await Promise.all(Array.from({ length: PARALLEL_LOADS }, loadNext));
+    if (urls !== this.urls) return;
+
+    this.loading = false;
+    const playable = images.filter(Boolean);
+    this.failed = urls.length > 0 && !playable.length;
+    let index = 0;
+    const show = () => {
+      this.image = playable[index++ % playable.length] ?? null;
       this.onChange();
     };
-    if (image.complete) display();
-    else image.onload = image.onerror = display;
+    show();
+    if (playable.length > 1) this.timer = setInterval(show, 1000 / FRAMES_PER_SECOND);
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    this.urls = [];
+    this.image = null;
+    this.loading = false;
+    this.loaded = 0;
   }
 }
 

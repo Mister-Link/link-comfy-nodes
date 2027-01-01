@@ -111,6 +111,14 @@ function folderType(name) {
   return name.replace(/^\[.*?\]/, "").split("_")[0].toLowerCase();
 }
 
+function drawFrame(canvas, image) {
+  const { width, height } = image;
+  if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(image, 0, 0);
+}
+
 /** Zoom the graph even when the pointer is over the fields, which lie on top of the canvas. */
 function forwardWheel(event) {
   event.preventDefault();
@@ -163,16 +171,20 @@ app.registerExtension({
       else if (preview.failed) preview.refresh();
     }
 
-    const image = createElement("img", "");
+    const canvas = createElement("canvas", "");
+    canvas.hidden = true;
     const imageArea = createElement("div", "lc-folder-preview");
+    imageArea.append(canvas);
     const status = createElement("div", "lc-folder-status", "0 frames");
     const preview = new FolderPreview(node, () => {
-      const { total } = preview;
+      const { total, image } = preview;
       const selected = preview.urls.length;
-      const size = preview.image ? `, ${preview.image.width} x ${preview.image.height}` : "";
-      status.textContent = `${total > selected ? `${selected} of ${total}` : total} frames${size}`;
-      imageArea.replaceChildren(...(preview.image ? [image] : []));
-      if (preview.image) image.src = preview.image.src;
+      const size = image ? `, ${image.width} x ${image.height}` : "";
+      status.textContent = preview.loading
+        ? `Loading ${preview.loaded} of ${selected} frames`
+        : `${total > selected ? `${selected} of ${total}` : total} frames${size}`;
+      canvas.hidden = !image;
+      if (image) drawFrame(canvas, image);
       if (total > 0) {
         loadCap.setMax(total);
         skipFirst.setMax(total - 1);
