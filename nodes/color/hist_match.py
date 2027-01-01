@@ -6,6 +6,8 @@ import torch
 
 from .lab import lab_to_rgb, rgb_to_lab
 
+MAX_SEED = 2**64 - 1  # same as KSampler
+
 
 @dataclass
 class _Sampling:
@@ -59,7 +61,7 @@ def _measure(
     lab: torch.Tensor, sampling: _Sampling, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the mean and covariance of an image's colors."""
-    generator = torch.Generator(device=lab.device).manual_seed(seed)
+    generator = torch.Generator(device=lab.device).manual_seed(seed % (MAX_SEED + 1))
     points = _balanced_sample(lab.reshape(-1, 3), sampling, generator)
     points = _trim_outliers(points, sampling.trim_low, sampling.trim_high)
     mean = points.mean(dim=0)
@@ -94,7 +96,7 @@ class MatchColorsToReferenceNode:
             "bin_ab": ("FLOAT", {"default": 6.0, "min": 0.1, "max": 50.0, "step": 0.5}),
             "trim_low": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 49.0, "step": 0.1}),
             "trim_high": ("FLOAT", {"default": 99.5, "min": 51.0, "max": 100.0, "step": 0.1}),
-            "seed": ("INT", {"default": 7, "min": 0, "max": 0x7fffffff}),
+            "seed": ("INT", {"default": 7, "min": 0, "max": MAX_SEED}),
         }, "optional": {"image_ref": ("IMAGE",)}}
 
     def match(

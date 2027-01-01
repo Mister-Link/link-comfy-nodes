@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { findWidget, runAfter } from "./shared.js";
 
 const NODE_NAME = "Global Seed";
-const MAX_SEED = 2147483647; // nodes/sampling/global_seed.py has it too
+const MAX_SEED = 2 ** 50; // nodes/sampling/global_seed.py has it too
 const SEED_WIDGETS = ["seed", "noise_seed", "seed_num"];
 const MUTED = 2;
 const BYPASSED = 4;
@@ -19,6 +19,12 @@ function nextSeed(seed, action) {
   if (action.startsWith("decrement")) return seed > 0 ? seed - 1 : MAX_SEED;
   if (action.startsWith("randomize")) return randomSeed();
   return seed;
+}
+
+/** Some nodes only take smaller seeds, and ComfyUI won't run with one above a node's limit. */
+function fitSeed(seed, { options }) {
+  const max = options?.max ?? MAX_SEED;
+  return seed > max ? seed % (max + 1) : seed;
 }
 
 /** All nodes that take part in a run, also those inside subgraphs. */
@@ -56,7 +62,7 @@ function applyGlobalSeed(graph) {
   let seed = nextSeed(findWidget(globalSeed, "value").value, action);
   setGlobalSeed(globalSeed, seed);
   for (const widget of nodes.flatMap(seedWidgets)) {
-    widget.value = seed;
+    widget.value = fitSeed(seed, widget);
     if (action.endsWith("for each node")) seed = nextSeed(seed, action);
   }
 }
