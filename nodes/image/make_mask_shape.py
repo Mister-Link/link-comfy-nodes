@@ -21,7 +21,7 @@ def _find_problem(
     return f"The region doesn't fit in the mask: {'; '.join(problems)}." if problems else None
 
 
-class CreateMaskWithRegionNode:
+class MakeMaskShapeNode:
     """Make a black mask with one white rectangle."""
 
     RETURN_TYPES = ("MASK",)
