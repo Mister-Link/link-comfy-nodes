@@ -40,6 +40,8 @@ class Spots:
 
     root: np.ndarray
     frame: np.ndarray
+    # How much of the smaller side was matched, 0 to 1. Different subjects share little.
+    share: float = 0.0
 
 
 @dataclass
@@ -57,7 +59,8 @@ def _device() -> torch.device:
         return torch.device("cpu")
 
 
-def _load_model():
+def load_model():
+    """The matching model, or None (with a warning) when it cannot be loaded."""
     try:
         import folder_paths
         from transformers import AutoModel
@@ -67,7 +70,7 @@ def _load_model():
         )
         return model.float().eval().to(_device())
     except Exception as error:
-        log.warning("[Stabilize Frames] could not load %s: %s", MODEL, error)
+        log.warning("[Spot matching] could not load %s: %s", MODEL, error)
         return None
 
 
@@ -105,14 +108,16 @@ def _match(root: _Patches, frame: _Patches) -> Spots:
     mutual = similarity.argmax(dim=0)[best] == torch.arange(len(best), device=best.device)
     mutual &= score > 0.8 * score[mutual].median()
     kept, best = mutual.cpu().numpy(), best.cpu().numpy()
-    return Spots(root.positions[kept], frame.positions[best[kept]])
+    share = kept.sum() / min(len(root.positions), len(frame.positions))
+    return Spots(root.positions[kept], frame.positions[best[kept]], float(share))
 
 
 def match_spots(
-    root: np.ndarray, root_alpha: np.ndarray, frames: list[np.ndarray], alphas: list[np.ndarray]
+    root: np.ndarray, root_alpha: np.ndarray, frames: list[np.ndarray], alphas: list[np.ndarray],
+    model=None,
 ) -> list[Spots] | None:
     """Match the root with every frame. None if the model is unavailable."""
-    model = _load_model()
+    model = model or load_model()
     if model is None:
         return None
     # The subject may look the other way in the frames, which the mirrored root matches better.

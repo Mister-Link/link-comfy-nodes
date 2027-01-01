@@ -1,5 +1,12 @@
+"""Give a subject the size and place of the body in its pose images.
+
+Frames of the same subject are matched by the spots they share, so it can be anything: a person,
+a dog, a house. Skeleton drawings share no spots with a subject, and neither do two different
+characters, so those are matched by the joints of the human body.
+"""
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 
@@ -17,6 +24,9 @@ from .body_joints import (
     scale_between,
     skeleton_body,
 )
+from .spot_matching import Spots, load_model, match_spots, scale_of
+
+log = logging.getLogger(__name__)
 
 INTERPOLATION = {
     "nearest-exact": cv2.INTER_NEAREST,
@@ -46,6 +56,10 @@ FLUX_SIZES = [
     (1504, 688),
     (1568, 672),
 ]
+# Less than this in common, and the frames show another subject or another side of it.
+MIN_SHARE = 0.18
+# How clearly the spots must keep or swap their left and right to tell where it is facing.
+CLEAR_FACING = 0.5
 SKELETON_BACKGROUND = 20  # skeleton renders have a background at most this bright (0-255)
 
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1, including the last pixel
@@ -132,23 +146,51 @@ def _skeleton_head(mask: np.ndarray) -> tuple[float, float]:
     return float(xs.mean()), float(tops[body] + ys.mean())
 
 
-def _measure_character(image: np.ndarray, detector) -> _Figure:
+def _measure_character(image: np.ndarray) -> _Figure:
     mask = _character_mask(image)
     box = _bounding_box(mask)
-    body = character_body(detector, image, box) if detector else Body()
-    return _Figure(mask, box, _character_head(mask, box), body)
+    return _Figure(mask, box, _character_head(mask, box), Body())
 
 
-def _measure_pose(pose: np.ndarray, detector) -> _Figure | None:
+def _measure_pose(pose: np.ndarray) -> _Figure | None:
     """Measure a skeleton render or a character frame; None if the frame is blank."""
     if not _is_skeleton(pose):
-        return _measure_character(pose, detector) if _character_mask(pose).any() else None
+        return _measure_character(pose) if _character_mask(pose).any() else None
     mask = _skeleton_mask(pose)
     if not mask.any():
         return None
     body = skeleton_body(pose)
     body.head = _skeleton_head(mask)
     return _Figure(mask, _bounding_box(mask), body.head, body)
+
+
+def _find_joints(
+    subject_images: np.ndarray, subjects: list[_Figure],
+    pose_images: np.ndarray, poses: list[_Figure | None], skeletons: bool,
+) -> None:
+    """Add the joints of every character. Skeletons have theirs already."""
+    detector = load_detector()
+    if detector is None:
+        return  # outlines are compared instead
+    for image, subject in zip(subject_images, subjects, strict=True):
+        subject.body = character_body(detector, image, subject.box)
+    for image, pose in zip(pose_images, poses, strict=True):
+        if pose is not None and not (skeletons and _is_skeleton(image)):
+            pose.body = character_body(detector, image, pose.box)
+
+    # Comparing outlines would only guess here, and a wrong guess looks like a result.
+    if any(len(subject.body.bones) < 2 for subject in subjects):
+        raise ValueError(
+            "Align Subject & Pose: skeletons can only be matched to a human body with visible legs, "
+            "and none was found in the subject" if skeletons else
+            "Align Subject & Pose: the subject and the pose frames have too little in common to match "
+            "them, and the subject has no human body with visible legs to go by instead"
+        )
+    if not skeletons and not any(pose and len(pose.body.bones) >= 2 for pose in poses):
+        raise ValueError(
+            "Align Subject & Pose: the subject and the pose frames have too little in common to match "
+            "them, and the frames show no human body with visible legs to go by instead"
+        )
 
 
 def _scale(subject: _Figure, pose: _Figure) -> float:
@@ -177,22 +219,74 @@ def _anchors(subject: _Figure, pose: _Figure) -> tuple[np.ndarray, np.ndarray]:
     return np.array(pair[0]), np.array(pair[1])
 
 
-def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[_Match]:
-    """Match every subject to its poses; the shorter batch repeats.
+def _paired(index: int, subject_count: int, poses: list[_Figure | None]) -> list[int]:
+    """Which poses belong to a subject; the shorter batch repeats.
 
-    A subject with several poses gets the median. One that only meets blank frames is
-    matched to all the others.
+    Blank frames are left out. A subject that only meets those gets all the other poses.
     """
+    paired = [i % len(poses) for i in range(index, max(subject_count, len(poses)), subject_count)]
+    visible = [i for i, pose in enumerate(poses) if pose is not None]
+    return [i for i in paired if i in visible] or visible
+
+
+def _match_batch(subjects: list[_Figure], poses: list[_Figure | None]) -> list[_Match]:
+    """Match every subject to its poses by joints. One with several poses gets the median."""
     matches = []
     for s, subject in enumerate(subjects):
-        pairs = range(s, max(len(subjects), len(poses)), len(subjects))
-        paired = [poses[i % len(poses)] for i in pairs]
-        targets = [p for p in paired if p is not None] or [p for p in poses if p is not None]
+        targets = [poses[i] for i in _paired(s, len(subjects), poses)]
         scale = float(np.median([_scale(subject, pose) for pose in targets]))
         anchors = [_anchors(subject, pose) for pose in targets]
         x, y = np.median([there - scale * here for here, there in anchors], axis=0)
         center = float(np.median([there[0] for _, there in anchors]))
         matches.append(_Match(scale, float(x), float(y), center))
+    return matches
+
+
+def _place_by_spots(subject: _Figure, matches: list[Spots]) -> _Match | None:
+    """Match a subject to frames of itself, or None if they have too little in common."""
+    left, top, right, bottom = subject.box
+    size = math.sqrt((right - left + 1) * (bottom - top + 1))
+    scales = [scale_of(spots, size) if spots.share >= MIN_SHARE else None for spots in matches]
+    found = [(scale, spots) for scale, spots in zip(scales, matches, strict=True) if scale]
+    if not found or len(found) * 2 < len(matches):
+        return None
+    scale = float(np.median([scale for scale, _ in found]))
+
+    turned = float(np.median([np.corrcoef(s.root[:, 0], s.frame[:, 0])[0, 1] for _, s in found]))
+    facing = np.sign(turned) if abs(turned) > CLEAR_FACING else 0
+    offsets = []
+    for _, spots in found:
+        # Facing the other way, every spot is on the other side of the body's middle.
+        middle = np.median(spots.root[:, 0])
+        x = np.median(spots.frame[:, 0] - scale * facing * (spots.root[:, 0] - middle))
+        y = np.median(spots.frame[:, 1] - scale * spots.root[:, 1])
+        offsets.append((x - scale * middle, y, x))
+    x, y, center = np.median(offsets, axis=0)
+    return _Match(scale, float(x), float(y), float(center))
+
+
+def _match_frames(
+    subject_images: np.ndarray, subjects: list[_Figure],
+    pose_images: np.ndarray, poses: list[_Figure | None],
+) -> list[_Match] | None:
+    """Match subjects to frames by the spots they share, or None if any subject needs its joints."""
+    model = load_model()
+    if model is None:
+        return None
+    matches = []
+    for s, (image, subject) in enumerate(zip(subject_images, subjects, strict=True)):
+        paired = _paired(s, len(subjects), poses)
+        spots = match_spots(
+            image[..., :3], subject.mask.astype(np.float32),
+            [pose_images[i][..., :3] for i in paired],
+            [poses[i].mask.astype(np.float32) for i in paired],
+            model,
+        )
+        match = _place_by_spots(subject, spots)
+        if match is None:
+            log.info("[Align Subject & Pose] subject %d has little in common with its frames, using joints", s + 1)
+            return None
+        matches.append(match)
     return matches
 
 
@@ -264,11 +358,11 @@ def _qwen_size(width: int, height: int) -> tuple[int, int]:
 
 
 class AlignSubjectPoseNode:
-    """Match each subject's body size and torso position to its pose.
+    """Match each subject's size and position to its pose.
 
-    Size comes from bone lengths, so crouched and jumping poses keep the right scale.
-    Position comes from the torso, so it does not matter which way either of them faces.
-    If the joints cannot be found, the outlines and heads are compared instead.
+    Frames of the same subject are compared by the spots they share, like Stabilize Frames
+    does, so any subject works, in any pose and facing either way. Skeletons and frames of
+    another character are compared by human joints.
 
     Returns one image per subject. All subjects and skeletons are framed together, so the
     crop stays fixed throughout the batch.
@@ -358,14 +452,20 @@ class AlignSubjectPoseNode:
         subject_images = subject_imgs.detach().float().cpu().numpy()
         pose_images = pose_imgs.detach().float().cpu().numpy()
 
-        detector = load_detector()
-        poses = [_measure_pose(image, detector) for image in pose_images]
+        poses = [_measure_pose(image) for image in pose_images]
         if not any(poses):
             raise ValueError(
                 "Align Subject & Pose: every pose frame is blank (no skeleton or character found)"
             )
-        subjects = [_measure_character(image, detector) for image in subject_images]
-        matches = _match_batch(subjects, poses)
+        subjects = [_measure_character(image) for image in subject_images]
+        skeletons = any(
+            pose is not None and _is_skeleton(image)
+            for image, pose in zip(pose_images, poses, strict=True)
+        )
+        matches = None if skeletons else _match_frames(subject_images, subjects, pose_images, poses)
+        if matches is None:
+            _find_joints(subject_images, subjects, pose_images, poses, skeletons)
+            matches = _match_batch(subjects, poses)
         fit, dx, dy = _fit_canvas(subjects, matches, poses, size, pad_factor)
 
         aligned = []

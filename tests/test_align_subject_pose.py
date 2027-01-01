@@ -44,8 +44,9 @@ def test_each_format_gives_its_own_output_size():
     figure = types.SimpleNamespace(mask=np.ones((40, 20), np.float32))
     stand_ins = {
         "load_detector": lambda: None,
-        "_measure_pose": lambda image, detector: figure,
-        "_measure_character": lambda image, detector: figure,
+        "load_model": lambda: None,
+        "_measure_pose": lambda image: figure,
+        "_measure_character": lambda image: figure,
         "_match_batch": lambda subjects, poses: [MODULE._Match(1.0, 0.0, 0.0, 0.0)],
         "_fit_canvas": lambda *args: (1.0, 0.0, 0.0),
     }
@@ -91,8 +92,33 @@ def test_facing_changes_neither_size_nor_height():
                 assert np.allclose(*results), (pose_left, results)
 
 
+def _spots(scale: float, mirrored: bool, share: float = 0.5):
+    """A grid of spots on a subject, and where a resized, moved copy shows them."""
+    across, down = np.meshgrid(np.arange(100.0, 401, 14), np.arange(50.0, 1051, 14))
+    root = np.stack([across.ravel(), down.ravel()], axis=1)
+    x = 250 - (root[:, 0] - 250) if mirrored else root[:, 0]
+    return MODULE.Spots(root, np.stack([x, root[:, 1]], axis=1) * scale + (30, 20), share)
+
+
+def test_spots_give_size_and_place_whichever_way_the_frames_face():
+    for scale in (0.5, 1.3):
+        for mirrored in (False, True):
+            match = MODULE._place_by_spots(_figure(True), [_spots(scale, mirrored)] * 3)
+            assert np.allclose((match.scale, match.x, match.y), (scale, 30, 20), atol=0.02 * 1000), match
+            assert abs(match.scale / scale - 1) < 0.01
+
+
+def test_subjects_with_little_in_common_are_not_matched_by_spots():
+    assert MODULE._place_by_spots(_figure(True), [_spots(1.0, False, share=0.05)] * 3) is None
+    good, bad = _spots(1.0, False), _spots(1.0, False, share=0.05)
+    assert MODULE._place_by_spots(_figure(True), [good, bad, bad]) is None
+    assert MODULE._place_by_spots(_figure(True), [good, good, bad]) is not None
+
+
 if __name__ == "__main__":
     test_flux_size_matches_flux_kontext_image_scale()
     test_qwen_size_is_one_megapixel_in_the_same_shape()
     test_each_format_gives_its_own_output_size()
     test_facing_changes_neither_size_nor_height()
+    test_spots_give_size_and_place_whichever_way_the_frames_face()
+    test_subjects_with_little_in_common_are_not_matched_by_spots()
