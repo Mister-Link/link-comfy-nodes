@@ -3,6 +3,7 @@
 from .color import (
     AnimationMatchShadeColorNode,
     ColorParserNode,
+    GetBackgroundColorNode,
     MatchColorsToReferenceNode,
 )
 from .corridorkey import CorridorKeyKeyer, CorridorKeyModelLoader
@@ -50,6 +51,7 @@ __all__ = [
     "CorridorKeyKeyer",
     "CorridorKeyModelLoader",
     "DropdownSelectNode",
+    "GetBackgroundColorNode",
     "GlobalSeedNode",
     "KSamplerAdvancedDual",
     "LoadFolderFilteredNode",
