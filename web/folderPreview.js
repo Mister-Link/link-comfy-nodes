@@ -108,7 +108,7 @@ export class FolderPreview {
   }
 }
 
-/** Draw an image as large as fits into the box, and return where it went. */
+/** Draw an image as large as fits into the box. */
 export function drawInside(ctx, image, box) {
   const scale = Math.min(box.width / image.width, box.height / image.height);
   const width = image.width * scale;
@@ -116,5 +116,4 @@ export function drawInside(ctx, image, box) {
   const x = box.x + (box.width - width) / 2;
   const y = box.y + (box.height - height) / 2;
   ctx.drawImage(image, x, y, width, height);
-  return { x, y, width, height };
 }

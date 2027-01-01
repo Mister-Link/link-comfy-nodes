@@ -137,7 +137,9 @@ app.registerExtension({
     const typeWidget = findWidget(node, "directory_prefix");
     const folderWidget = findWidget(node, "directory");
     const pagingWidgets = PAGING_WIDGETS.map((name) => findWidget(node, name));
-    [typeWidget, folderWidget, ...pagingWidgets].forEach(hideWidget);
+    // The anchor is set by clicking on the preview. -1 means it isn't set.
+    const anchorWidgets = ["anchor_x", "anchor_y"].map((name) => findWidget(node, name));
+    [typeWidget, folderWidget, ...pagingWidgets, ...anchorWidgets].forEach(hideWidget);
 
     let allFolders = folderWidget.options.values;
     const types = new Dropdown("type", (type) => {
@@ -174,23 +176,56 @@ app.registerExtension({
     const canvas = createElement("canvas", "");
     canvas.hidden = true;
     const imageArea = createElement("div", "lc-folder-preview");
-    imageArea.append(canvas);
-    const status = createElement("div", "lc-folder-status", "0 frames");
+    const marker = createElement("div", "lc-folder-anchor");
+    imageArea.append(canvas, marker);
+    const frameCount = createElement("span", "", "0 frames");
+    const anchorLabel = createElement("span", "lc-folder-anchor-label");
+    anchorLabel.title = "Remove the anchor";
+    const status = createElement("div", "lc-folder-status");
+    status.append(frameCount, anchorLabel);
     const preview = new FolderPreview(node, () => {
       const { total, image } = preview;
       const selected = preview.urls.length;
       const size = image ? `, ${image.width} x ${image.height}` : "";
-      status.textContent = preview.loading
+      frameCount.textContent = preview.loading
         ? `Loading ${preview.loaded} of ${selected} frames`
         : `${total > selected ? `${selected} of ${total}` : total} frames${size}`;
       canvas.hidden = !image;
       if (image) drawFrame(canvas, image);
+      showAnchor();
       if (total > 0) {
         loadCap.setMax(total);
         skipFirst.setMax(total - 1);
         everyNth.setMax(total);
       }
     });
+
+    function showAnchor() {
+      const [x, y] = anchorWidgets.map((widget) => widget.value);
+      const isSet = x >= 0 && y >= 0;
+      anchorLabel.textContent = isSet ? `⌖ ${x}, ${y} ✕` : "";
+      marker.hidden = !isSet || !preview.image;
+      if (marker.hidden) return;
+      const { width, height } = preview.image;
+      marker.style.left = `${canvas.offsetLeft + (x / width) * canvas.offsetWidth}px`;
+      marker.style.top = `${canvas.offsetTop + (y / height) * canvas.offsetHeight}px`;
+    }
+
+    function setAnchor(...point) {
+      anchorWidgets.forEach((widget, index) => setValue(widget, point[index]));
+      showAnchor();
+    }
+
+    canvas.title = "Click to set the anchor";
+    canvas.addEventListener("click", ({ offsetX, offsetY }) => {
+      const { width, height } = preview.image;
+      setAnchor(
+        Math.min(Math.round((offsetX / canvas.offsetWidth) * width), width - 1),
+        Math.min(Math.round((offsetY / canvas.offsetHeight) * height), height - 1),
+      );
+    });
+    anchorLabel.addEventListener("click", () => setAnchor(-1, -1));
+    new ResizeObserver(showAnchor).observe(canvas);
 
     const root = createElement("div", "lc-folder");
     const fields = [types, folders, loadCap, skipFirst, everyNth].map(({ field }) => field);
@@ -225,6 +260,7 @@ app.registerExtension({
       [loadCap, skipFirst, everyNth].forEach((field) => field.show());
       types.setOptions(typeWidget.options.values, typeWidget.value);
       showFolders();
+      showAnchor();
       refresh();
       preview.refresh();
     });

@@ -93,7 +93,7 @@ def _measure_positions(frames: list[np.ndarray], alphas: list[np.ndarray]) -> np
 
 
 def _parse_anchor(anchor, width: int, height: int) -> np.ndarray | None:
-    """Read an anchor from Load Folder with Anchor, scaled to the current frame size.
+    """Read an anchor from Load Folder by Type, scaled to the current frame size.
 
     Anything that isn't an anchor counts as "no anchor".
     """

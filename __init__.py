@@ -15,7 +15,6 @@ from .nodes import (
     DropdownSelectNode,
     GlobalSeedNode,
     KSamplerAdvancedDual,
-    LoadFolderAnchorNode,
     LoadFolderFilteredNode,
     LoadFolderNode,
     LoadModel,
@@ -44,7 +43,6 @@ from .nodes import (
 
 NODE_CLASS_MAPPINGS = {
     "Load Folder": LoadFolderNode,
-    "Load Folder with Anchor": LoadFolderAnchorNode,
     "Load Folder by Type": LoadFolderFilteredNode,
     "Load Model": LoadModel,
     "Align Frames to Root": AlignFramesToRootNode,
@@ -84,7 +82,6 @@ NODE_CLASS_MAPPINGS = {
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Load Folder": "Load Folder",
-    "Load Folder with Anchor": "Load Folder with Anchor",
     "Load Folder by Type": "Load Folder by Type",
     "Load Model": "Load Model",
     "Align Frames to Root": "Align Frames to Root",

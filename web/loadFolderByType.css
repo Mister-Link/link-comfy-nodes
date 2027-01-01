@@ -93,6 +93,7 @@ input.lc-folder-value {
 }
 
 .lc-folder-preview {
+  position: relative;
   display: flex;
   flex: 1;
   align-items: center;
@@ -104,6 +105,29 @@ input.lc-folder-value {
 .lc-folder-preview canvas {
   max-width: 100%;
   max-height: 100%;
+  cursor: crosshair;
+}
+
+/* A cross, centered on the anchor. */
+.lc-folder-anchor {
+  position: absolute;
+  width: 19px;
+  height: 19px;
+  background:
+    linear-gradient(#00e0ff, #00e0ff) center / 2px 100% no-repeat,
+    linear-gradient(#00e0ff, #00e0ff) center / 100% 2px no-repeat;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.lc-folder-anchor[hidden] {
+  display: none;
+}
+
+.lc-folder-anchor-label {
+  margin-left: 8px;
+  color: #00e0ff;
+  cursor: pointer;
 }
 
 .lc-folder-status {

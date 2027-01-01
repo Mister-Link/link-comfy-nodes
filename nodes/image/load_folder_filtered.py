@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 
 import folder_paths
 from aiohttp import web
 from server import PromptServer
 
-from .load_folder import LoadFolderNode
+from .load_folder import BIGMAX, LoadFolderNode
 
 ALL_PREFIX = "all"
 
@@ -50,20 +51,51 @@ async def _folders_route(request):
     return web.json_response(_folders_by_type(request.rel_url.query.get("prefix", ALL_PREFIX)))
 
 
+def _anchor_coordinate(value: int, size: int) -> int:
+    """Clamp a coordinate to the frame; -1 (nothing picked) means the center."""
+    return size // 2 if value < 0 else min(size - 1, value)
+
+
 class LoadFolderFilteredNode(LoadFolderNode):
-    """Load a frame folder picked from a newest-first list, filtered by name prefix."""
+    """Load a frame folder picked from a newest-first list, filtered by name prefix.
+
+    Clicking on the preview picks an anchor point, shared by all frames.
+    """
+
+    # The anchor comes last: saved workflows connect to outputs by position.
+    RETURN_TYPES = (*LoadFolderNode.RETURN_TYPES, "STRING")
+    RETURN_NAMES = (*LoadFolderNode.RETURN_NAMES, "anchor")
 
     @classmethod
     def INPUT_TYPES(cls):
         folders = _folders_by_type()
+        coordinate = ("INT", {"default": -1, "min": -1, "max": BIGMAX, "step": 1})
         return {
             "required": {
                 "directory_prefix": ([ALL_PREFIX, *folders["prefixes"]],),
                 "directory": (folders["directories"],),
             },
-            "optional": dict(cls.PAGING_INPUTS),
+            "optional": {**cls.PAGING_INPUTS, "anchor_x": coordinate, "anchor_y": coordinate},
         }
 
-    def load_images(self, directory: str, directory_prefix: str = ALL_PREFIX, **paging: int):
+    def load_images(
+        self,
+        directory: str,
+        directory_prefix: str = ALL_PREFIX,
+        anchor_x: int = -1,
+        anchor_y: int = -1,
+        **paging: int,
+    ):
         # The prefix only filters the folder list in the browser.
-        return super().load_images(directory, **paging)
+        loaded = super().load_images(directory, **paging)
+        height, width = loaded["result"][0].shape[1:3]
+        anchor = {
+            "format": "link-comfy-nodes/anchor-v1",
+            "sourceSize": {"w": width, "h": height},
+            "anchor": {
+                "x": _anchor_coordinate(anchor_x, width),
+                "y": _anchor_coordinate(anchor_y, height),
+            },
+        }
+        loaded["result"] = (*loaded["result"], json.dumps(anchor))
+        return loaded
