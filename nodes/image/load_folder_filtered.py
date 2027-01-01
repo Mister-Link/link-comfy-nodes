@@ -69,7 +69,18 @@ class LoadFolderFilteredNode(LoadFolderNode):
     @classmethod
     def INPUT_TYPES(cls):
         folders = _folders_by_type()
-        coordinate = ("INT", {"default": -1, "min": -1, "max": BIGMAX, "step": 1})
+        # Set by clicking on the preview, so never shown as a field or an input.
+        coordinate = (
+            "INT",
+            {
+                "default": -1,
+                "min": -1,
+                "max": BIGMAX,
+                "step": 1,
+                "hidden": True,
+                "socketless": True,
+            },
+        )
         return {
             "required": {
                 "directory_prefix": ([ALL_PREFIX, *folders["prefixes"]],),

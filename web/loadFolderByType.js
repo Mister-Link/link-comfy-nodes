@@ -140,6 +140,10 @@ app.registerExtension({
     // The anchor is set by clicking on the preview. -1 means it isn't set.
     const anchorWidgets = ["anchor_x", "anchor_y"].map((name) => findWidget(node, name));
     [typeWidget, folderWidget, ...pagingWidgets, ...anchorWidgets].forEach(hideWidget);
+    for (const { name } of anchorWidgets) {
+      const socket = node.inputs.findIndex((input) => input.name === name);
+      if (socket >= 0) node.removeInput(socket);
+    }
 
     let allFolders = folderWidget.options.values;
     const types = new Dropdown("type", (type) => {
@@ -177,12 +181,14 @@ app.registerExtension({
     canvas.hidden = true;
     const imageArea = createElement("div", "lc-folder-preview");
     const marker = createElement("div", "lc-folder-anchor");
+    const coordinates = createElement("span", "");
+    marker.append(coordinates);
     imageArea.append(canvas, marker);
     const frameCount = createElement("span", "", "0 frames");
-    const anchorLabel = createElement("span", "lc-folder-anchor-label");
-    anchorLabel.title = "Remove the anchor";
+    const removeAnchor = createElement("span", "lc-folder-remove-anchor", "✕ anchor");
+    removeAnchor.title = "Remove the anchor";
     const status = createElement("div", "lc-folder-status");
-    status.append(frameCount, anchorLabel);
+    status.append(frameCount, removeAnchor);
     const preview = new FolderPreview(node, () => {
       const { total, image } = preview;
       const selected = preview.urls.length;
@@ -203,10 +209,13 @@ app.registerExtension({
     function showAnchor() {
       const [x, y] = anchorWidgets.map((widget) => widget.value);
       const isSet = x >= 0 && y >= 0;
-      anchorLabel.textContent = isSet ? `⌖ ${x}, ${y} ✕` : "";
+      removeAnchor.hidden = !isSet;
       marker.hidden = !isSet || !preview.image;
       if (marker.hidden) return;
       const { width, height } = preview.image;
+      coordinates.textContent = `(${x}, ${y})`;
+      marker.classList.toggle("lc-label-left", x > width / 2);
+      marker.classList.toggle("lc-label-below", y < height / 2);
       marker.style.left = `${canvas.offsetLeft + (x / width) * canvas.offsetWidth}px`;
       marker.style.top = `${canvas.offsetTop + (y / height) * canvas.offsetHeight}px`;
     }
@@ -224,7 +233,7 @@ app.registerExtension({
         Math.min(Math.round((offsetY / canvas.offsetHeight) * height), height - 1),
       );
     });
-    anchorLabel.addEventListener("click", () => setAnchor(-1, -1));
+    removeAnchor.addEventListener("click", () => setAnchor(-1, -1));
     new ResizeObserver(showAnchor).observe(canvas);
 
     const root = createElement("div", "lc-folder");

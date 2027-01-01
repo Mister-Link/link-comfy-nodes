@@ -120,11 +120,33 @@ input.lc-folder-value {
   pointer-events: none;
 }
 
-.lc-folder-anchor[hidden] {
+/* The coordinates go on the side of the cross with the most room. */
+.lc-folder-anchor span {
+  position: absolute;
+  bottom: 12px;
+  left: 14px;
+  color: #00e0ff;
+  font-size: 12px;
+  text-shadow: 0 0 2px #000, 0 0 2px #000;
+  white-space: nowrap;
+}
+
+.lc-folder-anchor.lc-label-left span {
+  right: 14px;
+  left: auto;
+}
+
+.lc-folder-anchor.lc-label-below span {
+  top: 12px;
+  bottom: auto;
+}
+
+.lc-folder-anchor[hidden],
+.lc-folder-remove-anchor[hidden] {
   display: none;
 }
 
-.lc-folder-anchor-label {
+.lc-folder-remove-anchor {
   margin-left: 8px;
   color: #00e0ff;
   cursor: pointer;
