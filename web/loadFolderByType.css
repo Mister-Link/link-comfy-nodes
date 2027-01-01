@@ -117,7 +117,7 @@ input.lc-folder-value {
     linear-gradient(#00e0ff, #00e0ff) center / 2px 100% no-repeat,
     linear-gradient(#00e0ff, #00e0ff) center / 100% 2px no-repeat;
   transform: translate(-50%, -50%);
-  pointer-events: none;
+  cursor: crosshair;
 }
 
 /* The coordinates go on the side of the cross with the most room. */

@@ -183,6 +183,7 @@ app.registerExtension({
     const marker = createElement("div", "lc-folder-anchor");
     const coordinates = createElement("span", "");
     marker.append(coordinates);
+    marker.title = "Right-click to remove the anchor";
     imageArea.append(canvas, marker);
     const status = createElement("div", "lc-folder-status", "0 frames");
     const preview = new FolderPreview(node, () => {
@@ -219,19 +220,26 @@ app.registerExtension({
       showAnchor();
     }
 
-    canvas.title = "Click to set the anchor, right-click it to remove it";
-    canvas.addEventListener("click", ({ offsetX, offsetY }) => {
+    canvas.title = "Click to set the anchor";
+    // The cross lies on top of the canvas, so listen to both.
+    imageArea.addEventListener("click", ({ clientX, clientY }) => {
+      if (!preview.image) return;
+      const box = canvas.getBoundingClientRect();
+      const fractionX = (clientX - box.x) / box.width;
+      const fractionY = (clientY - box.y) / box.height;
+      if (fractionX < 0 || fractionX > 1 || fractionY < 0 || fractionY > 1) return;
       const { width, height } = preview.image;
       setAnchor(
-        Math.min(Math.round((offsetX / canvas.offsetWidth) * width), width - 1),
-        Math.min(Math.round((offsetY / canvas.offsetHeight) * height), height - 1),
+        Math.min(Math.round(fractionX * width), width - 1),
+        Math.min(Math.round(fractionY * height), height - 1),
       );
     });
     imageArea.addEventListener("contextmenu", (event) => {
       if (marker.hidden) return;
       const { x, y, width, height } = marker.getBoundingClientRect();
       const distance = Math.hypot(event.clientX - x - width / 2, event.clientY - y - height / 2);
-      if (distance > width) return; // not near the cross: show the usual menu
+      // Not near the cross or its coordinates: show the usual menu.
+      if (distance > width && !marker.contains(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
       setAnchor(-1, -1);
